@@ -1,0 +1,162 @@
+"""Reward-triggered fluorescence and first-lick latency analysis."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+
+import numpy as np
+
+from .data import RawRecording, SessionData, piezo_samples
+from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid
+from .processing import Processed, checkpoint
+from .sync import Alignment
+
+@dataclass(frozen=True)
+class RewardParameters:
+    source: str = "auto"
+    signal: str = "dff"
+    pre_s: float = 5.
+    post_s: float = 10.
+    lick_threshold_v: float = .05
+    bin_s: float = .25
+    fp_color: str = "red"
+    baseline_mode: str = "linear"
+
+    def validate(self):
+        if self.source not in ("auto", "alignment", "p0", "syringe", "none"):
+            raise ValueError("Unknown reward event source")
+        if self.signal not in ("dff", "z"):
+            raise ValueError("Unknown FP signal")
+        if self.fp_color not in ("red", "green"):
+            raise ValueError("Unknown FP color")
+        if self.baseline_mode not in BASELINE_DESCRIPTIONS:
+            raise ValueError("Unknown baseline mode")
+        if not np.all(np.isfinite([self.pre_s, self.post_s, self.lick_threshold_v, self.bin_s])):
+            raise ValueError("Reward analysis parameters must be finite")
+        if not (0 < self.pre_s <= 3600 and 0 < self.post_s <= 3600):
+            raise ValueError("Reward windows must be positive and no longer than 3600 seconds")
+        if not 0 < self.bin_s <= self.post_s or self.post_s / self.bin_s > 10000:
+            raise ValueError("Histogram bin width must be positive, no longer than the response window, and produce at most 10,000 bins")
+
+
+@dataclass
+class RewardAnalysis:
+    params: RewardParameters
+    source_label: str
+    message: str
+    time_s: np.ndarray
+    dff: Average
+    z: Average | None
+    trials: list[dict]
+    bin_edges_s: np.ndarray
+    lick_counts: np.ndarray
+    first_lick_times_s: dict[int, float] = field(default_factory=dict)
+
+    @property
+    def display(self):
+        return self.z if self.z is not None else self.dff
+
+    def metadata(self):
+        return {"parameters": asdict(self.params), "baseline_method": BASELINE_DESCRIPTIONS[self.params.baseline_mode],
+                "source": self.source_label,
+                "message": self.message, "trials": self.trials,
+                "included_fp_trials": self.dff.numbers,
+                "included_z_trials": self.z.numbers if self.z is not None else None,
+                "zscore": "Optional; each corrected trial uses its own pre-event mean and sample SD (ddof=1)",
+                "lick_rule": "First native piezo sample >= threshold at/after reward, before the next reward and within the post window; no interpolation",
+                "histogram_unit": "Trial count; at most one first lick per reward",
+                "sem": "Sample SD across included trials divided by sqrt(n); unavailable for n < 2"}
+
+
+def reward_onsets(raw: RawRecording, session: SessionData, alignment: Alignment,
+                  params: RewardParameters) -> tuple[np.ndarray, str, str]:
+    if params.source == "none":
+        return np.empty(0), "No rewards (confirmed for this sweep)", ""
+    if params.source == "alignment":
+        return raw.alignment_rises.copy(), "Alignment-channel rising edges (selected as rewards)", ""
+    if params.source == "syringe":
+        return raw.syringe_intervals[:, 0].copy(), "Syringe-channel rising edges", ""
+    if not len(session.p0_host):
+        message = ("P0 log contains no usable reward events." if session.p0_log_present else
+                   "No P0 reward log found. Select Alignment pulses only if those pulses represent reward delivery.")
+        return np.empty(0), "P0 rewards", message
+    if not alignment.usable:
+        return np.empty(0), "P0 rewards", "Session timing is unresolved. Resolve timing, or explicitly select measured alignment-channel reward pulses."
+    # Prefer measured NI edges when the P0 command also generated a DO3 edge.
+    # This also handles P0 being a subset of a larger DO3 pulse sequence.
+    if alignment.status == "automatic" and len(session.do3_host) and len(raw.alignment_rises) == len(session.do3_host):
+        indexes = np.searchsorted(session.do3_host, session.p0_host)
+        indexes = np.clip(indexes, 0, max(0, len(session.do3_host) - 1))
+        previous = np.maximum(0, indexes - 1)
+        indexes = np.where(np.abs(session.do3_host[previous] - session.p0_host) <
+                           np.abs(session.do3_host[indexes] - session.p0_host), previous, indexes)
+        if len(np.unique(indexes)) == len(indexes) and np.all(np.abs(session.do3_host[indexes] - session.p0_host) <= .002):
+            return raw.alignment_rises[indexes].copy(), "P0 rewards mirrored on the alignment channel (NI edges)", ""
+    return alignment.to_ws(session.p0_host), "P0 rewards mapped from host timestamps", "Reward times use the session clock fit; direct mirrored NI edges were not identified."
+
+
+def _first_lick(times, volts, onset, end, threshold, next_reward, gap_starts, gap_ends, tolerance):
+    if not len(times):
+        return None, "unavailable"
+    # Exclude the next reward boundary so one observed lick cannot serve two rewards.
+    stop = min(end, next_reward)
+    a = np.searchsorted(times, onset, side="left")
+    b = np.searchsorted(times, stop, side="left" if next_reward <= end else "right")
+    candidates = np.flatnonzero(np.isfinite(volts[a:b]) & (volts[a:b] >= threshold))
+    hit = float(times[a + candidates[0]]) if len(candidates) else None
+    observed_end = hit if hit is not None else stop
+    if times[0] > onset + tolerance or times[-1] < observed_end - tolerance:
+        return None, "incomplete_coverage"
+    if np.any((gap_starts < observed_end) & (gap_ends > onset)):
+        return None, "piezo_gap"
+    examined = volts[a:(a + candidates[0] + 1) if hit is not None else b]
+    if not len(examined) or not np.all(np.isfinite(examined)):
+        return None, "invalid_piezo"
+    if hit is not None:
+        return hit, "detected"
+    return None, "no_lick_before_next_reward" if next_reward < end else "no_lick"
+
+
+def piezo_intervals(times):
+    intervals = np.diff(times)
+    dt = float(np.median(intervals)) if len(intervals) else .001
+    return intervals, dt, max(.01, 5 * dt)
+
+
+def analyze_rewards(raw: RawRecording, session: SessionData, processed: Processed,
+                    alignment: Alignment, params: RewardParameters,
+                    cancel=None, progress=lambda _: None) -> RewardAnalysis:
+    params.validate()
+    checkpoint(cancel)
+    onsets, source_label, message = reward_onsets(raw, session, alignment, params)
+    onsets = np.sort(np.asarray(onsets, dtype=float))
+    relative = epoch_grid(params.pre_s, params.post_s, processed.output_hz,
+                          len(onsets) * (2 if params.signal == "z" else 1), "Reward")
+    piezo_time, piezo_voltage = piezo_samples(raw, session, alignment)
+    intervals, dt, gap_limit = piezo_intervals(piezo_time)
+    gaps = np.flatnonzero(intervals > gap_limit)
+    gap_starts, gap_ends = piezo_time[gaps], piezo_time[gaps + 1]
+    trials, dff = [], ([], [])
+    z = ([], []) if params.signal == "z" else None
+    first_lick_times = {}
+    for number, onset in enumerate(onsets, 1):
+        checkpoint(cancel)
+        progress(f"Analyzing reward {number} / {len(onsets)}…")
+        row = {"trial": number, "onset_s": float(onset), "first_lick_latency_s": None}
+        add_trial(processed, relative, params.pre_s, params.post_s, raw.duration, row, number, dff, z,
+                  params.baseline_mode)
+        next_reward = onsets[number] if number < len(onsets) else np.inf
+        hit, status = _first_lick(piezo_time, piezo_voltage, onset,
+                                 onset + params.post_s, params.lick_threshold_v, next_reward,
+                                 gap_starts, gap_ends, 1.5 * dt)
+        row["lick_status"] = status
+        if hit is not None:
+            first_lick_times[number] = hit
+            row["first_lick_latency_s"] = float(hit - onset)
+        trials.append(row)
+    edges = np.arange(0, params.post_s, params.bin_s)
+    edges = np.append(edges, params.post_s)
+    latencies = [t["first_lick_latency_s"] for t in trials if t["lick_status"] == "detected"]
+    counts, _ = np.histogram(latencies, bins=edges)
+    return RewardAnalysis(params, source_label, message, relative, average(*dff, len(relative)),
+                          average(*z, len(relative)) if z is not None else None,
+                          trials, edges, counts, first_lick_times)

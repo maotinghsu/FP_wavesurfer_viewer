@@ -1,0 +1,1295 @@
+"""Desktop FP viewer. Acquisition hardware is never opened."""
+from __future__ import annotations
+
+import logging
+import time
+import traceback
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets as W
+import pyqtgraph as pg
+
+from .data import Discovery, discover, inspect_h5, inspect_session, pairing_candidates, piezo_samples
+from .export import export_result
+from .infusions import ShamSweepCache, compare_infusions
+from .infusion_bleach import analyze_infusion_bleach, compare_infusion_bleach
+from .pipeline import Pipeline, Preview
+from .plot_export import install_plot_export_fixes
+from .processing import Cancelled, Parameters, checkpoint
+from .settings import (PROJECT_ROOT, load_infusion_bleach_comparison_settings, load_infusion_bleach_settings,
+                       load_infusion_settings, load_lick_settings, load_overview_settings,
+                       load_overview_native_settings, load_settings, load_tone_settings,
+                       load_view_settings, save_settings)
+from .sync import manual_alignment
+from .video import VideoDecoder
+from .analysis_views import ChannelPanel, InfusionBleachPanel, InfusionPanel, LickPanel, RewardPanel, TonePanel
+from .licks import analyze_licks
+from .lick_qc import LickQCPanel, event_trace
+from .rewards import analyze_rewards
+from .tones import TONE_GROUPS, analyze_tones
+
+
+class Job(QtCore.QThread):
+    succeeded = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+    progress = QtCore.Signal(str)
+    cancelled = QtCore.Signal()
+
+    def __init__(self, function, parent=None):
+        super().__init__(parent)
+        self.function = function
+
+    def run(self):
+        try:
+            result = self.function(self.isInterruptionRequested, self.progress.emit)
+            checkpoint(self.isInterruptionRequested)
+            self.succeeded.emit(result)
+        except Cancelled:
+            self.cancelled.emit()
+        except Exception as exc:
+            logging.error("Background task failed\n%s", traceback.format_exc())
+            self.failed.emit(str(exc))
+
+
+class VideoPanel(W.QLabel):
+    def __init__(self, channel: int):
+        super().__init__()
+        self.channel = channel
+        self.original = None
+        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(160, 100)
+        self.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Expanding)
+        self.setStyleSheet("background:#182b39; color:#dbe6ef; border-radius:6px; padding:4px;")
+        self.show_message("Select a recording")
+
+    def show_message(self, message):
+        self.original = None
+        self.clear()
+        self.setText(f"CAMERA {self.channel}\n\n{message}")
+
+    def show_frame(self, image):
+        self.original = QtGui.QPixmap.fromImage(image)
+        self._resize()
+
+    def _resize(self):
+        if self.original:
+            self.setPixmap(self.original.scaled(self.size() - QtCore.QSize(8, 8),
+                           QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                           QtCore.Qt.TransformationMode.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._resize()
+
+
+def spin(value, minimum, maximum, decimals=2, suffix=""):
+    widget = W.QDoubleSpinBox()
+    widget.setRange(minimum, maximum)
+    widget.setDecimals(decimals)
+    widget.setValue(value)
+    widget.setSuffix(suffix)
+    widget.setKeyboardTracking(False)
+    return widget
+
+
+class MainWindow(W.QMainWindow):
+    def __init__(self, data_root: Path | None = None, settings_path: Path | None = None,
+                 auto_discover: bool = True):
+        super().__init__()
+        self.setWindowTitle("FP Viewer · recording preview")
+        self.resize(1380, 940)
+        self.setMinimumSize(850, 650)
+        self.settings_path = settings_path
+        params, saved_root = load_settings(settings_path)
+        self.reward_defaults, self.visible_channels = load_view_settings(settings_path)
+        self._reward_source_preference = self.reward_defaults.source
+        self.root = Path(data_root) if data_root else saved_root
+        self.pipeline = Pipeline()
+        self.discovery = Discovery([], [], [])
+        self.preview: Preview | None = None
+        self.reward_result = None
+        self.lick_result = None
+        self._infusion_revision = 0
+        self._infusion_bleach_comp_revision = 0
+        self._bleach_revision = 0
+        self.sham_cache = ShamSweepCache()
+        self._tone_revision = 0
+        self._tone_pending = False
+        self._analysis_revision = 0
+        self._qc_pending = False
+        self._qc_revision = 0
+        self._play_end = None
+        self._reward_pending = False
+        self.job = None
+        self.decoder = None
+        self.retired_decoders = []
+        self.video_token = 0
+        self.displayed_video_token = -1
+        self.current_time = 0.
+        self.playing = False
+        self.dirty = False
+        self._closing = False
+        self._updating = False
+        self._build(params)
+        self.timer = QtCore.QTimer(self)
+        self.timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
+        self.timer.setInterval(34)  # At most 30 display updates per second.
+        self.timer.timeout.connect(self._tick)
+        self.timer.start()
+        self._set_busy(False)
+        if auto_discover:
+            QtCore.QTimer.singleShot(0, self.scan)
+
+    def _build(self, params):
+        self.setStyleSheet("QMainWindow {background:#f2f5f8;} QGroupBox {font-weight:600;} QPushButton {padding:5px 9px;} QToolTip {color:#172b3a; background:#ffffff;}")
+        central = W.QWidget()
+        self.setCentralWidget(central)
+        outer = W.QVBoxLayout(central)
+        header = W.QHBoxLayout()
+        title = W.QLabel("FP Viewer")
+        title.setStyleSheet("font-size:22px;font-weight:700;color:#123c52;")
+        header.addWidget(title)
+        self.subtitle = W.QLabel("Offline recording preview · WaveSurfer + TwoCamera")
+        self.subtitle.setStyleSheet("color:#526778;")
+        header.addWidget(self.subtitle, 1)
+        outer.addLayout(header)
+        splitter = W.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        outer.addWidget(splitter, 1)
+        sidebar = W.QWidget()
+        sidebar.setMinimumWidth(290)
+        side = W.QVBoxLayout(sidebar)
+        side.setContentsMargins(4, 4, 10, 4)
+        scroll = W.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(sidebar)
+        scroll.setMinimumWidth(310)
+        splitter.addWidget(scroll)
+        self.sidebar = sidebar
+
+        source_group = W.QGroupBox("1 · Choose recording")
+        source = W.QVBoxLayout(source_group)
+        self.root_label = W.QLabel(str(self.root))
+        self.root_label.setWordWrap(True)
+        self.root_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        source.addWidget(self.root_label)
+        row = W.QHBoxLayout()
+        self.folder_button = W.QPushButton("Data folder…")
+        self.h5_button = W.QPushButton("H5 file…")
+        self.folder_button.clicked.connect(self.browse_root)
+        self.h5_button.clicked.connect(self.browse_h5)
+        row.addWidget(self.folder_button)
+        row.addWidget(self.h5_button)
+        source.addLayout(row)
+        self.scan_button = W.QPushButton("Refresh recording list")
+        self.scan_button.clicked.connect(self.scan)
+        source.addWidget(self.scan_button)
+        self.recording_box = W.QComboBox()
+        self.recording_box.setMinimumContentsLength(18)
+        self.recording_box.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.recording_box.currentIndexChanged.connect(self._recording_changed)
+        source.addWidget(W.QLabel("WaveSurfer recording"))
+        source.addWidget(self.recording_box)
+        self.sweep_box = W.QComboBox()
+        self.sweep_box.currentIndexChanged.connect(self._selection_changed)
+        source.addWidget(self.sweep_box)
+        source.addWidget(W.QLabel("TwoCamera session folder"))
+        self.session_box = W.QComboBox()
+        self.session_box.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.session_box.setMinimumContentsLength(18)
+        self.session_box.currentIndexChanged.connect(self._selection_changed)
+        source.addWidget(self.session_box)
+        manual_folder = W.QPushButton("Browse session folder…")
+        manual_folder.clicked.connect(self.browse_session)
+        source.addWidget(manual_folder)
+        self.pair_label = W.QLabel("Select an H5 recording to begin.")
+        self.pair_label.setWordWrap(True)
+        source.addWidget(self.pair_label)
+        side.addWidget(source_group)
+
+        processing_group = W.QGroupBox("2 · Processing")
+        processing = W.QFormLayout(processing_group)
+        self.carrier = spin(params.carrier_hz, .01, 1000000, 3, " Hz")
+        self.green_carrier = spin(params.green_carrier_hz, .01, 1000000, 3, " Hz")
+        self.green_enabled = W.QCheckBox("Process green FP")
+        self.green_enabled.setChecked(params.green_enabled)
+        self.green_enabled.toggled.connect(self._mark_dirty)
+        self.lowpass = spin(params.lowpass_hz, .01, 100000, 3, " Hz")
+        self.output_rate = spin(params.output_hz, .01, 1000000, 3, " Hz")
+        processing.addRow(self.green_enabled)
+        for label, control in (("Red carrier", self.carrier), ("Green carrier", self.green_carrier), ("Low-pass", self.lowpass),
+                               ("Output rate", self.output_rate)):
+            processing.addRow(label, control)
+            control.valueChanged.connect(self._mark_dirty)
+        self.apply_button = W.QPushButton("Load / Apply parameters")
+        self.apply_button.setStyleSheet("background:#147d80;color:white;font-weight:600;padding:8px;")
+        self.apply_button.clicked.connect(self.apply)
+        processing.addRow(self.apply_button)
+        side.addWidget(processing_group)
+
+        channels_group = W.QGroupBox("Channel mapping · one-based positions")
+        channels = W.QFormLayout(channels_group)
+        self.channel_controls = []
+        for label, value in (("Alignment", params.alignment_channel), ("Syringe", params.syringe_channel), ("Red FP", params.fp_channel)):
+            control = W.QSpinBox()
+            control.setRange(1, 256)
+            control.setValue(value)
+            control.valueChanged.connect(self._mark_dirty)
+            self.channel_controls.append(control)
+            channels.addRow(label, control)
+        self.extra_channels = {}
+        for label, key in (("Green FP", "green_channel"), ("Vm", "vm_channel"), ("LFP", "lfp_channel"), ("Piezo", "piezo_channel")):
+            control = W.QSpinBox()
+            control.setRange(0 if key == "piezo_channel" else 1, 256)
+            control.setSpecialValueText("Harp CSV" if key == "piezo_channel" else "")
+            control.setValue(getattr(params, key))
+            control.valueChanged.connect(self._mark_dirty)
+            self.extra_channels[key] = control
+            channels.addRow(label, control)
+        self.threshold = spin(params.pulse_threshold_v, -100, 100, 3, " V")
+        self.threshold.valueChanged.connect(self._mark_dirty)
+        channels.addRow("Pulse threshold", self.threshold)
+        self.channel_label = W.QLabel("Channel positions refer to the WaveSurfer header, not NI terminal numbers.")
+        self.channel_label.setWordWrap(True)
+        channels.addRow(self.channel_label)
+        side.addWidget(channels_group)
+
+        timing_group = W.QGroupBox("3 · Preview synchronization")
+        timing = W.QFormLayout(timing_group)
+        self.timing_mode = W.QComboBox()
+        self.timing_mode.addItems(["Automatic pulse fit", "Manual offset / drift"])
+        timing.addRow(self.timing_mode)
+        self.offset = spin(0, -86400, 86400, 6, " s")
+        self.drift = spin(0, -10000, 10000, 3, " ppm")
+        self.offset.setToolTip("WaveSurfer seconds = session seconds × (1 + drift / 1,000,000) + offset")
+        timing.addRow("Offset", self.offset)
+        timing.addRow("Drift", self.drift)
+        self.timing_apply = W.QPushButton("Apply timing")
+        self.timing_apply.clicked.connect(self.apply_timing)
+        timing.addRow(self.timing_apply)
+        self.timing_label = W.QLabel("Timing will be checked after loading.")
+        self.timing_label.setWordWrap(True)
+        timing.addRow(self.timing_label)
+        side.addWidget(timing_group)
+
+        self.raw_check = W.QCheckBox("Show raw modulated FP")
+        self.sync_check = W.QCheckBox("Show alignment pulse trace")
+        self.raw_check.toggled.connect(self._toggle_optional)
+        self.sync_check.toggled.connect(self._toggle_optional)
+        side.addWidget(self.raw_check)
+        side.addWidget(self.sync_check)
+        self.export_button = W.QPushButton("Export CSV + plot + metadata")
+        self.export_button.clicked.connect(self.export)
+        side.addWidget(self.export_button)
+        self.diagnostics = W.QPlainTextEdit()
+        self.diagnostics.setReadOnly(True)
+        self.diagnostics.setMinimumHeight(140)
+        self.diagnostics.setMaximumHeight(220)
+        self.diagnostics.setPlaceholderText("Recording and alignment diagnostics")
+        side.addWidget(self.diagnostics)
+        side.addStretch()
+
+        main = W.QWidget()
+        layout = W.QVBoxLayout(main)
+        layout.setContentsMargins(4, 0, 0, 0)
+        self.recording_title = W.QLabel("Choose a recording, then click Load / Apply parameters")
+        self.recording_title.setWordWrap(True)
+        self.recording_title.setStyleSheet("color:#23485d;font-weight:600;")
+        layout.addWidget(self.recording_title)
+        vertical = W.QSplitter(QtCore.Qt.Orientation.Vertical)
+        layout.addWidget(vertical, 1)
+        videos = W.QWidget()
+        vlayout = W.QHBoxLayout(videos)
+        vlayout.setContentsMargins(0, 0, 0, 0)
+        self.video_panels = {}
+        self.frame_labels = {}
+        for channel in (0, 1):
+            box = W.QWidget()
+            column = W.QVBoxLayout(box)
+            column.setContentsMargins(0, 0, 0, 0)
+            label = W.QLabel(f"Camera {channel}")
+            self.frame_labels[channel] = label
+            column.addWidget(label)
+            panel = VideoPanel(channel)
+            self.video_panels[channel] = panel
+            column.addWidget(panel, 1)
+            vlayout.addWidget(box, 1)
+        vertical.addWidget(videos)
+        pg.setConfigOptions(antialias=False, foreground="#304b5e")
+        install_plot_export_fixes()
+        self.graphics = pg.GraphicsLayoutWidget()
+        self.graphics.setBackground("w")
+        self.graphics.setMinimumHeight(260)
+        self.plot_tabs = W.QTabWidget()
+        overview = W.QWidget()
+        overview_layout = W.QVBoxLayout(overview)
+        visibility = W.QHBoxLayout()
+        self.overview_checks = {}
+        overview_defaults = load_overview_settings(self.settings_path)
+        for key, label in (("red", "Red FP"), ("green", "Green FP"), ("syringe", "Syringe"), ("piezo", "Piezo")):
+            box = W.QCheckBox(label)
+            box.setChecked(overview_defaults[key])
+            box.toggled.connect(self._toggle_optional)
+            box.toggled.connect(self._save_preferences)
+            visibility.addWidget(box)
+            self.overview_checks[key] = box
+        self.native_toggle = W.QToolButton()
+        self.native_toggle.setText("Native channels…")
+        self.native_toggle.setCheckable(True)
+        visibility.addWidget(self.native_toggle)
+        overview_layout.addLayout(visibility)
+        overview_scroll = W.QScrollArea()
+        self.overview_scroll = overview_scroll
+        overview_scroll.setWidgetResizable(True)
+        overview_scroll.setFrameShape(W.QFrame.Shape.NoFrame)
+        overview_scroll.setWidget(self.graphics)
+        overview_layout.addWidget(overview_scroll, 1)
+        self.overview_checks["green"].setToolTip("Enable Process green FP, choose its channel, and apply parameters to load this trace.")
+        self.plot_tabs.addTab(overview, "Recording overview")
+        self.reward_panel = RewardPanel(self.reward_defaults)
+        self.reward_panel.requested.connect(self.compute_rewards)
+        self.reward_panel.changed.connect(self._reward_changed)
+        self.plot_tabs.addTab(self.reward_panel, "Reward average + first lick")
+        self.channel_panel = ChannelPanel(self.visible_channels)
+        self.channel_panel.selection_changed.connect(self._save_preferences)
+        self.channel_panel.seek_requested.connect(self.seek)
+        self.plot_tabs.addTab(self.channel_panel, "WaveSurfer channels")
+        self.tone_panel = TonePanel(load_tone_settings(self.settings_path))
+        self.tone_panel.requested.connect(self.compute_tones)
+        self.tone_panel.changed.connect(self._tone_changed)
+        self.plot_tabs.addTab(self.tone_panel, "Tone-aligned FP")
+        self.lick_panel = LickPanel(load_lick_settings(self.settings_path))
+        self.lick_panel.requested.connect(self.compute_rewards)
+        self.lick_panel.changed.connect(self._lick_changed)
+        self.plot_tabs.addTab(self.lick_panel, "Lick-aligned FP")
+        self.qc_panel = LickQCPanel()
+        self.qc_panel.requested.connect(self._request_qc)
+        self.qc_panel.seek_requested.connect(self.seek)
+        self.qc_panel.play_requested.connect(self._play_qc)
+        self.plot_tabs.currentChanged.connect(self._tab_changed)
+        self.plot_tabs.addTab(self.qc_panel, "Lick QC")
+        self.infusion_panel = InfusionPanel(
+            load_infusion_settings(self.settings_path),
+            load_infusion_bleach_comparison_settings(self.settings_path),
+        )
+        self.infusion_panel.requested.connect(self.compute_infusions)
+        self.infusion_panel.browse_requested.connect(self.browse_sham)
+        self.infusion_panel.changed.connect(self._infusion_changed)
+        self.infusion_panel.sham_changed.connect(self._sham_changed)
+        self.infusion_panel.bleach_requested.connect(self.compute_infusion_bleach_comparison)
+        self.infusion_panel.bleach_changed.connect(self._infusion_bleach_comp_changed)
+        self.infusion_panel.bleach_display_changed.connect(self._save_preferences)
+        self.infusion_panel.seek_requested.connect(self.seek)
+        self.plot_tabs.addTab(self.infusion_panel, "Infusion comparison")
+        self.bleach_panel = InfusionBleachPanel(load_infusion_bleach_settings(self.settings_path))
+        self.bleach_panel.requested.connect(self.compute_infusion_bleach)
+        self.bleach_panel.changed.connect(self._bleach_changed)
+        self.bleach_panel.seek_requested.connect(self.seek)
+        self.plot_tabs.addTab(self.bleach_panel, "Infusion bleaching")
+        vertical.addWidget(self.plot_tabs)
+        vertical.setSizes([250, 530])
+        self.plots = {}
+        self.cursors = {}
+        self.edge_regions = []
+        for row_index, key in enumerate(("envelope", "green_envelope", "syringe", "piezo", "raw", "sync")):
+            plot = self.graphics.addPlot(row=row_index, col=0)
+            plot.showGrid(x=True, y=True, alpha=.18)
+            plot.setMouseEnabled(x=True, y=True)
+            if row_index:
+                plot.setXLink(self.plots["envelope"])
+            plot.setLabel("bottom", "WaveSurfer time", units="s")
+            plot.setLabel("left", key.capitalize())
+            cursor = pg.InfiniteLine(angle=90, pen=pg.mkPen("#d14648", width=1), movable=False)
+            plot.addItem(cursor, ignoreBounds=True)
+            self.plots[key], self.cursors[key] = plot, cursor
+            if key in ("envelope", "green_envelope"):
+                for _ in range(2):
+                    region = pg.LinearRegionItem(values=(0, 0), movable=False, brush=(215, 70, 70, 30), pen=pg.mkPen(None))
+                    region.setZValue(-10)
+                    plot.addItem(region, ignoreBounds=True)
+                    self.edge_regions.append(region)
+        self.plots["envelope"].addLegend(offset=(8, 3), colCount=2)
+        self.plots["green_envelope"].addLegend(offset=(8, 3), colCount=2)
+        self.curves = {
+            "envelope": self.plots["envelope"].plot(pen=pg.mkPen("#2876b7", width=1.2), name="FP envelope"),
+            "syringe": self.plots["syringe"].plot(pen="#d17a20", fillLevel=0, brush=(226, 153, 60, 55)),
+            "piezo": self.plots["piezo"].plot(pen="#667988"),
+            "raw": self.plots["raw"].plot(pen="#8954ac"),
+            "sync": self.plots["sync"].plot(pen="#5076ac"),
+            "green_envelope": self.plots["green_envelope"].plot(pen="#238d53", name="Green envelope"),
+            "green_raw": self.plots["raw"].plot(pen="#238d53"),
+        }
+        for curve in self.curves.values():
+            curve.setDownsampling(auto=True, method="peak")
+            curve.setClipToView(True)
+        self.plots["envelope"].sigXRangeChanged.connect(self._update_raw)
+        self.graphics.scene().sigMouseClicked.connect(self._plot_clicked)
+        self.overview_native = ChannelPanel(load_overview_native_settings(self.settings_path),
+                                            graphics=self.graphics, primary=self.plots["envelope"], row_offset=len(self.plots))
+        overview_layout.insertWidget(1, self.overview_native)
+        self.overview_native.hide()
+        self.native_toggle.toggled.connect(self.overview_native.setVisible)
+        self.overview_native.selection_changed.connect(self._toggle_optional)
+        self.overview_native.selection_changed.connect(self._save_preferences)
+        self.overview_native.seek_requested.connect(self.seek)
+        self._toggle_optional()
+
+        controls = W.QHBoxLayout()
+        self.play_button = W.QPushButton("▶ Play")
+        self.play_button.clicked.connect(self.toggle_play)
+        controls.addWidget(self.play_button)
+        self.speed_box = W.QComboBox()
+        for value in (.1, .25, .5, 1, 2, 4):
+            self.speed_box.addItem(f"{value:g}×", value)
+        self.speed_box.setCurrentIndex(3)
+        self.speed_box.currentIndexChanged.connect(self._speed_changed)
+        controls.addWidget(self.speed_box)
+        self.slider = W.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.slider.setRange(0, 1000000)
+        self.slider.valueChanged.connect(self._slider_seek)
+        controls.addWidget(self.slider, 1)
+        self.time_spin = spin(0, 0, 86400, 3, " s")
+        self.time_spin.valueChanged.connect(self.seek)
+        controls.addWidget(self.time_spin)
+        self.fit_button = W.QPushButton("Fit traces")
+        self.fit_button.clicked.connect(self.fit_traces)
+        controls.addWidget(self.fit_button)
+        layout.addLayout(controls)
+        self.notes_label = W.QLabel("Preview timing uses host timestamps. The red cursor links the plots and both videos.")
+        self.notes_label.setWordWrap(True)
+        self.notes_label.setStyleSheet("color:#627888;font-size:11px;")
+        layout.addWidget(self.notes_label)
+        splitter.addWidget(main)
+        splitter.setSizes([330, 1040])
+        splitter.setStretchFactor(1, 1)
+        self.status_label = W.QLabel("Ready")
+        self.statusBar().addWidget(self.status_label, 1)
+        self.progress_bar = W.QProgressBar()
+        self.progress_bar.setMaximumWidth(140)
+        self.progress_bar.setRange(0, 0)
+        self.statusBar().addPermanentWidget(self.progress_bar)
+        self.cancel_button = W.QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.cancel_job)
+        self.statusBar().addPermanentWidget(self.cancel_button)
+
+    def params(self):
+        return Parameters(self.carrier.value(), self.lowpass.value(), self.output_rate.value(),
+                          *(c.value() for c in self.channel_controls), self.threshold.value(),
+                          green_carrier_hz=self.green_carrier.value(), green_enabled=self.green_enabled.isChecked(),
+                          **{key: control.value() for key, control in self.extra_channels.items()})
+
+    def _set_busy(self, busy):
+        self.sidebar.setEnabled(not busy)
+        self.progress_bar.setVisible(busy)
+        self.cancel_button.setEnabled(busy)
+        available = self.preview is not None
+        self.export_button.setEnabled(available and not busy and not self.dirty)
+        self.timing_apply.setEnabled(available and not busy)
+        self.play_button.setEnabled(available and not busy)
+        self.slider.setEnabled(available and not busy)
+        self.time_spin.setEnabled(available and not busy)
+        self.apply_button.setEnabled(self.recording_box.currentData() is not None and not busy)
+        self.reward_panel.controls.setEnabled(available and not busy and not self.dirty)
+        self.lick_panel.controls.setEnabled(available and not busy and not self.dirty)
+        self.infusion_panel.set_controls_enabled(available and not busy and not self.dirty)
+        self.bleach_panel.controls.setEnabled(available and not busy and not self.dirty)
+        self.tone_panel.controls.setEnabled(available and not busy and not self.dirty)
+        self.channel_panel.selector.setEnabled(available and not busy)
+        self.overview_native.selector.setEnabled(available and not busy)
+        self.qc_panel.controls.setEnabled(available and not busy and not self.dirty and self.qc_panel.reward is not None)
+
+    def _job(self, function, success, on_cancel=None, on_error=None):
+        if self.job is not None:
+            return
+        self.pause()
+        self._set_busy(True)
+        job = Job(function, self)
+        self.job = job
+        job.progress.connect(self.status_label.setText)
+        job.failed.connect(self._error)
+        if on_error is not None:
+            job.failed.connect(on_error)
+        job.cancelled.connect(on_cancel or (lambda: self.status_label.setText("Cancelled. Previous preview is unchanged.")))
+        job.succeeded.connect(success)
+        job.finished.connect(lambda: self._job_finished(job))
+        job.start()
+
+    def _job_finished(self, job):
+        if self.job is job:
+            self.job = None
+            self._set_busy(False)
+        job.deleteLater()
+        if self._reward_pending and self.preview and not self._closing:
+            self.compute_rewards()
+        if self._tone_pending and self.job is None:
+            self.compute_tones()
+        if self._qc_pending and self.preview and not self._closing and self.job is None:
+            self._request_qc()
+
+    def cancel_job(self):
+        if self.job:
+            self.job.requestInterruption()
+            self.status_label.setText("Cancelling after the current processing step…")
+
+    def _error(self, message):
+        self.status_label.setText(f"Error: {message}")
+        self.diagnostics.appendPlainText(f"ERROR: {message}")
+
+    def scan(self):
+        if self.job:
+            return
+        self.root_label.setText(str(self.root))
+        self._job(lambda cancel, progress: discover(self.root, cancel, progress), self._discovered)
+
+    def _discovered(self, discovery):
+        self.discovery = discovery
+        self._updating = True
+        self.recording_box.clear()
+        self.recording_box.addItem("Choose a recording…", None)
+        for recording in discovery.recordings:
+            self.recording_box.addItem(recording.path.name, recording)
+            self.recording_box.setItemData(self.recording_box.count() - 1, str(recording.path), QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.session_box.clear()
+        self.session_box.addItem("None — FP only", None)
+        for session in discovery.sessions:
+            self.session_box.addItem(session.path.name, session.path)
+            self.session_box.setItemData(self.session_box.count() - 1, str(session.path), QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.sweep_box.clear()
+        self._updating = False
+        self._clear_preview()
+        self.diagnostics.setPlainText("\n".join(discovery.warnings))
+        self.status_label.setText(f"Found {len(discovery.recordings)} H5 recording(s) and {len(discovery.sessions)} session folder(s). Choose a recording.")
+        try:
+            self._save_preferences()
+        except OSError as exc:
+            self.diagnostics.appendPlainText(f"Preferences could not be saved: {exc}")
+        if self.root.is_file() and discovery.recordings:
+            self.recording_box.setCurrentIndex(1)
+
+    def _recording_changed(self):
+        if self._updating:
+            return
+        self._updating = True
+        self.sweep_box.clear()
+        recording = self.recording_box.currentData()
+        if recording:
+            for sweep in recording.sweeps:
+                self.sweep_box.addItem(f"{sweep.name} · {sweep.samples / recording.fs:.2f} s", sweep.name)
+            matches = pairing_candidates(recording, self.discovery.sessions)
+            index = self.session_box.findData(matches[0].path) if len(matches) == 1 else 0
+            self.session_box.setCurrentIndex(max(0, index))
+            self.pair_label.setText("Unique time-overlap candidate; pulse fit will verify timing." if len(matches) == 1 else
+                                   "Multiple overlapping sessions: choose the folder manually." if matches else
+                                   "No unique time match. Choose a session folder, or use FP only.")
+            self.channel_label.setText("\n".join(f"{i+1}: {name} [{recording.units[i]}]" + (" (inactive)" if i not in recording.active else "") for i, name in enumerate(recording.names)))
+        self._updating = False
+        self._selection_changed()
+
+    def _selection_changed(self):
+        if self._updating:
+            return
+        self._clear_preview()
+        self._set_busy(False)
+        session = self.session_box.currentData()
+        self.session_box.setToolTip(str(session) if session else "No session selected")
+
+    def _clear_preview(self):
+        self.pause()
+        self._stop_decoder()
+        self.preview = None
+        self.reward_result = None
+        self._reward_pending = False
+        source = self.reward_panel.source
+        if source.currentData() == "none":
+            with QtCore.QSignalBlocker(source):
+                source.setCurrentIndex(source.findData(self._reward_source_preference))
+        self.reward_panel.clear()
+        self._clear_licks()
+        self._clear_infusions()
+        self._clear_infusion_bleach_comparison()
+        self._clear_infusion_bleach()
+        self._clear_tones()
+        self.channel_panel.set_recording()
+        self.overview_native.set_recording()
+        for curve in self.curves.values():
+            curve.setData([], [])
+        for region in self.edge_regions:
+            region.setRegion((0, 0))
+        for panel in self.video_panels.values():
+            panel.show_message("Load the selected recording")
+        self.recording_title.setText("Choose a recording, then click Load / Apply parameters")
+        self.timing_label.setText("Timing will be checked after loading.")
+        self.timing_mode.setCurrentIndex(0)
+        self.dirty = False
+
+    def browse_root(self):
+        folder = W.QFileDialog.getExistingDirectory(self, "Choose data folder", str(self.root if self.root.is_dir() else self.root.parent))
+        if folder:
+            self.root = Path(folder)
+            self.scan()
+
+    def browse_h5(self):
+        file, _ = W.QFileDialog.getOpenFileName(self, "Choose WaveSurfer recording", str(self.root), "WaveSurfer (*.h5)")
+        if file:
+            self.root = Path(file)
+            self.scan()
+
+    def browse_session(self):
+        folder = W.QFileDialog.getExistingDirectory(self, "Choose TwoCamera session folder", str(self.root if self.root.is_dir() else self.root.parent))
+        if folder:
+            path = Path(folder).resolve()
+            index = self.session_box.findData(path)
+            if index < 0:
+                self.discovery.sessions.append(inspect_session(path))
+                self.session_box.addItem(path.name, path)
+                index = self.session_box.count() - 1
+            self.session_box.setCurrentIndex(index)
+
+    def _mark_dirty(self):
+        if self._updating:
+            return
+        if self.preview:
+            self.pause()
+            self.dirty = True
+            self._reward_changed()
+            self._clear_infusions("Apply FP parameters before updating the infusion comparison.")
+            self._clear_infusion_bleach_comparison("Apply FP parameters before fitting the bleaching comparison.")
+            self.infusion_panel.set_controls_enabled(False)
+            self._clear_infusion_bleach("Apply FP parameters before fitting the bleaching curve.")
+            self.bleach_panel.controls.setEnabled(False)
+            self._clear_tones("Apply FP parameters before updating tone analysis.")
+            self.tone_panel.controls.setEnabled(False)
+            self.export_button.setEnabled(False)
+            self.status_label.setText("Parameters changed. Click Load / Apply to update the displayed preview.")
+
+    def apply(self):
+        recording = self.recording_box.currentData()
+        if recording is None or self.job:
+            return
+        try:
+            params = self.params()
+            params.validate(recording.fs)
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        sweep, folder = self.sweep_box.currentData(), self.session_box.currentData()
+        self._job(lambda cancel, progress: self.pipeline.run(recording, sweep, folder, params, cancel, progress), self._loaded)
+
+    @staticmethod
+    def _event_trace(intervals, duration):
+        x, y = [0.], [0.]
+        for start, end in intervals:
+            x.extend([start, start, end, end])
+            y.extend([0, 1, 1, 0])
+        x.append(duration)
+        y.append(0)
+        return np.asarray(x), np.asarray(y)
+
+    def _loaded(self, preview: Preview):
+        self.preview = preview
+        self.dirty = False
+        self._clear_infusions("Update the infusion comparison for this sweep.")
+        self._clear_infusion_bleach_comparison("Click Fit & compare to fit drug (and optional sham) baseline curves.")
+        self._clear_infusion_bleach("Click Fit bleaching curve to fit the baseline for this sweep.")
+        raw, processed = preview.raw, preview.processed
+        self.recording_title.setText(f"{raw.recording.path.name}  ·  {raw.sweep.name}  ·  {raw.duration:.2f} s  ·  {raw.recording.fs:g} → {processed.output_hz:g} Hz")
+        self.recording_title.setToolTip(str(raw.recording.path))
+        self.curves["envelope"].setData(processed.time_s, processed.envelope)
+        self.plots["envelope"].setLabel("left", "Red FP", units=raw.unit)
+        green = preview.green_processed
+        self.curves["green_envelope"].setData(green.time_s if green is not None else [],
+                                              green.envelope if green is not None else [])
+        if green is not None:
+            self.plots["green_envelope"].setLabel("left", "Green FP", units=raw.recording.units[preview.params.green_channel - 1])
+        self._toggle_optional()
+        self.plots["raw"].setLabel("left", "Raw FP", units=raw.unit)
+        self.plots["syringe"].setLabel("left", "Syringe")
+        self.plots["piezo"].setLabel("left", "Piezo", units="V")
+        self.plots["sync"].setLabel("left", "Alignment", units="high")
+        self.curves["syringe"].setData(*self._event_trace(raw.syringe_intervals, raw.duration))
+        self.curves["sync"].setData(*self._event_trace(raw.alignment_intervals, raw.duration))
+        self.plots["syringe"].setYRange(-.1, 1.2, padding=0)
+        self.plots["sync"].setYRange(-.1, 1.2, padding=0)
+        for index, region in enumerate(self.edge_regions):
+            region.setRegion((0, processed.edge_margin_s) if index % 2 == 0 else
+                             (max(0, raw.duration - processed.edge_margin_s), raw.duration))
+        self.time_spin.setMaximum(raw.duration)
+        self._automatic_alignment = preview.alignment
+        if preview.alignment.usable and self.timing_mode.currentIndex() == 0:
+            self.offset.setValue(preview.alignment.offset_s)
+            self.drift.setValue((preview.alignment.scale - 1) * 1e6)
+        self.apply_timing()
+        self.fit_traces()
+        self.channel_panel.set_recording(raw.recording, raw.sweep,
+                                         {preview.params.vm_channel: "Vm", preview.params.lfp_channel: "LFP"})
+        self.overview_native.set_recording(raw.recording, raw.sweep,
+                                          {preview.params.vm_channel: "Vm", preview.params.lfp_channel: "LFP"})
+        self._toggle_optional()
+        initial = 0.
+        if preview.alignment.usable and preview.session.cameras:
+            initial = max(float(preview.alignment.to_ws(c.host_times[0])) for c in preview.session.cameras)
+        self.seek(initial)
+        self.notes_label.setText(f"Demodulated FP. Shaded {processed.edge_margin_s:g} s filter edges are excluded from the default Y fit and event analysis. Timing is a preview estimate.")
+        try:
+            self._save_preferences()
+        except OSError as exc:
+            self.diagnostics.appendPlainText(f"Preferences could not be saved: {exc}")
+        self.status_label.setText("Preview ready. Change parameters and click Apply, or play / seek through the recording.")
+
+    def apply_timing(self):
+        if not self.preview:
+            return
+        self.pause()
+        try:
+            alignment = self._automatic_alignment if self.timing_mode.currentIndex() == 0 else manual_alignment(self.offset.value(), self.drift.value())
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        self.preview.alignment = alignment
+        if alignment.usable:
+            quality = f"; RMS {alignment.rms_ms:.3f} ms, max {alignment.max_ms:.3f} ms" if alignment.rms_ms is not None else ""
+            self.timing_label.setText(f"{alignment.status.capitalize()}: offset {alignment.offset_s:.6f} s, drift {(alignment.scale-1)*1e6:.2f} ppm{quality}.")
+        else:
+            self.timing_label.setText("Unresolved — videos and Harp timing are unavailable. Native WaveSurfer piezo remains usable.\n" + alignment.reason)
+        self._stop_decoder()
+        session = self.preview.session
+        for channel, panel in self.video_panels.items():
+            panel.show_message("No video for this camera" if alignment.usable else "Timing unresolved")
+            self.frame_labels[channel].setText(f"Camera {channel}")
+        times, volts = piezo_samples(self.preview.raw, session, alignment)
+        if len(times):
+            # Native WaveSurfer timing is contiguous by construction; do not scan
+            # millions of native timestamps for Harp gaps on the GUI thread.
+            native = self.preview.raw.piezo_voltage is not None
+            values = volts if native else volts.copy()
+            if not native and len(times) > 1:
+                gaps = np.flatnonzero(np.diff(times) > max(.01, 5 * np.median(np.diff(times))))
+                values[gaps] = np.nan
+            self.curves["piezo"].setData(times, values, connect="finite")
+        else:
+            self.curves["piezo"].setData([], [])
+        if alignment.usable and session.cameras:
+            decoder = VideoDecoder(session.cameras, alignment, self)
+            self.decoder = decoder
+            decoder.frames.connect(lambda token, frames: self._frames(decoder, token, frames))
+            decoder.diagnostic.connect(self.diagnostics.appendPlainText)
+            decoder.start()
+        raw = self.preview.raw
+        lines = [f"H5: {raw.recording.path}", f"Session: {session.path or 'none'}",
+                 f"Alignment rises: {len(raw.alignment_rises)} | Syringe events: {len(raw.syringe_intervals)}",
+                 f"Alignment: {alignment.reason}",
+                 f"Demodulated FP units: {raw.unit}"]
+        lines.extend(raw.warnings + session.warnings)
+        self.diagnostics.setPlainText("\n\n".join(lines))
+        self.seek(self.current_time)
+        self.reward_result = None
+        self.reward_panel.clear("Updating reward analysis for the applied timing…")
+        self._clear_licks("Updating lick analysis for the applied timing…")
+        self._clear_tones("No sound ID 10 or 11 trials in the selected TwoCamera folder.")
+        supported_ids = {sid for sid, _, _ in TONE_GROUPS}
+        self._tone_pending = any(trial.sound_id in supported_ids for trial in session.sound_trials)
+        if self._tone_pending:
+            self.tone_panel.clear("Updating tone analysis for the applied timing…")
+        self._reward_pending = True
+        if self.job is None:
+            self.compute_rewards()
+
+    def _save_preferences(self):
+        try:
+            params = self.preview.params if self.preview else self.params()
+            reward = replace(self.reward_panel.parameters(), source=self._reward_source_preference)
+            save_settings(params, self.root, self.settings_path,
+                          reward=reward, channels=self.channel_panel.selected, lick=self.lick_panel.parameters(),
+                          overview={key: box.isChecked() for key, box in self.overview_checks.items()},
+                          overview_native=self.overview_native.selected, infusion=self.infusion_panel.parameters(),
+                          tone=self.tone_panel.parameters(), infusion_bleach=self.bleach_panel.parameters(),
+                          infusion_bleach_comparison=self.infusion_panel.bleach_parameters())
+        except (OSError, ValueError) as exc:
+            if hasattr(self, "diagnostics"):
+                self.diagnostics.appendPlainText(f"Preferences could not be saved: {exc}")
+
+    def _reward_changed(self):
+        source = self.reward_panel.source.currentData()
+        if source != "none":
+            self._reward_source_preference = source
+        self.reward_result = None
+        self._reward_pending = False
+        self.reward_panel.clear("Reward settings changed. Click Update reward analysis after applying any FP parameter changes.")
+        self._clear_licks("Shared settings changed. Update the analysis after applying any FP parameter changes.")
+        enabled = self.preview is not None and not self.dirty and self.job is None
+        self.reward_panel.controls.setEnabled(enabled)
+        self.lick_panel.controls.setEnabled(enabled)
+
+    def _clear_licks(self, message=None):
+        self._analysis_revision += 1
+        self._qc_revision += 1
+        self._qc_pending = False
+        self.qc_panel.clear(message or "Update lick analysis to inspect events.")
+        self.lick_result = None
+        if message is None:
+            self.lick_panel.clear()
+        else:
+            self.lick_panel.clear(message)
+
+    def _lick_changed(self):
+        self._clear_licks("Lick settings changed. Click Update lick analysis.")
+
+    def compute_rewards(self):
+        if self.preview is None or self.dirty or self.job is not None or self._closing:
+            return
+        self._reward_pending = False
+        try:
+            params = self.reward_panel.parameters()
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        preview = self.preview
+        alignment = preview.alignment
+        lick_params = self.lick_panel.parameters()
+        current_reward = self.reward_result
+        if current_reward is None:
+            self.reward_panel.clear("Calculating reward-aligned FP and first-lick latencies…")
+        self._clear_licks("Calculating lick-aligned FP…")
+        revision = self._analysis_revision
+
+        def calculate(cancel, progress):
+            processed = preview.green_processed if params.fp_color == "green" else preview.processed
+            if processed is None:
+                raise ValueError("Enable Process green FP and Load / apply before selecting green for analysis.")
+            inputs = (preview.raw, preview.session, processed, alignment)
+            reward = current_reward or analyze_rewards(*inputs, params, cancel, progress)
+            try:
+                lick = analyze_licks(*inputs, reward, lick_params, cancel, progress)
+            except ValueError as exc:
+                return reward, None, str(exc)
+            return reward, lick, ""
+
+        def cancelled():
+            self.status_label.setText("Analysis cancelled.")
+            if revision == self._analysis_revision:
+                self.lick_panel.clear("Lick analysis cancelled. Click Update lick analysis to retry.")
+                if current_reward is None:
+                    self.reward_panel.clear("Reward analysis cancelled. Click Update reward analysis to retry.")
+
+        self._job(calculate, lambda results: self._analyses_loaded(revision, *results), cancelled)
+
+    def _analyses_loaded(self, revision, result, lick, message):
+        if revision != self._analysis_revision:
+            return
+        self.reward_result = result
+        self.lick_result = lick
+        self.reward_panel.display(result)
+        if lick is None:
+            self.lick_panel.clear(message)
+        else:
+            self.lick_panel.display(lick)
+        self.qc_panel.set_results(result, lick, self.preview.raw.duration)
+        self._save_preferences()
+        self.status_label.setText(f"Preview ready · reward FP: {len(result.display.numbers)}/{len(result.trials)} trials · "
+                                  f"first licks: {int(np.sum(result.lick_counts))}. {result.message}")
+
+    def _clear_tones(self, message=None):
+        self._tone_revision += 1
+        self._tone_pending = False
+        if message is None:
+            self.tone_panel.clear()
+        else:
+            self.tone_panel.clear(message)
+
+    def _tone_changed(self):
+        self._clear_tones("Tone settings changed. Click Update tone analysis.")
+        self._save_preferences()
+
+    def compute_tones(self):
+        if self.preview is None or self.dirty or self.job is not None or self._closing:
+            return
+        panel, preview = self.tone_panel, self.preview
+        self._clear_tones("Calculating tone-aligned FP…")
+        revision, params = self._tone_revision, panel.parameters()
+        processed = preview.green_processed if params.fp_color == "green" else preview.processed
+        if processed is None:
+            panel.clear("Enable Process green FP and Load / Apply to analyze green FP.")
+            return
+        inputs = (preview.raw, preview.session, processed, preview.alignment, params)
+
+        def loaded(result):
+            if revision == self._tone_revision:
+                panel.display(result)
+                self.status_label.setText("Tone analysis ready. " + result.message)
+
+        def failed(message):
+            if revision == self._tone_revision:
+                panel.clear(message)
+
+        def cancelled():
+            failed("Tone analysis cancelled. Click Update tone analysis to retry.")
+            self.status_label.setText("Tone analysis cancelled.")
+
+        self._job(lambda cancel, progress: analyze_tones(*inputs, cancel, progress), loaded, cancelled, failed)
+
+    def _clear_infusions(self, message=None):
+        self._infusion_revision += 1
+        if message is None:
+            self.infusion_panel.clear()
+        else:
+            self.infusion_panel.clear(message)
+
+    def _infusion_changed(self):
+        self._clear_infusions("Inputs changed. Update the infusion comparison.")
+        self._save_preferences()
+
+    def _sham_changed(self):
+        if self.infusion_panel.sham is None:
+            self.sham_cache.clear()
+        self._clear_infusions("Sham selection changed. Update the infusion comparison.")
+        self._clear_infusion_bleach_comparison("Sham selection changed. Click Fit & compare to recalculate.")
+        self._save_preferences()
+
+    def browse_sham(self):
+        if self.preview is None or self.dirty or self.job is not None or self._closing:
+            return
+        current = self.infusion_panel.sham
+        start = current.path.parent if current else self.preview.raw.recording.path.parent
+        filename, _ = W.QFileDialog.getOpenFileName(self, "Choose sham WaveSurfer recording", str(start), "WaveSurfer (*.h5)")
+        if filename:
+            self._job(lambda cancel, progress: inspect_h5(Path(filename)), self.infusion_panel.set_sham)
+
+    def compute_infusions(self):
+        if self.preview is None or self.dirty or self.job is not None or self._closing:
+            return
+        self._clear_infusions("Calculating infusion comparison…")
+        revision = self._infusion_revision
+        preview, panel = self.preview, self.infusion_panel
+        params = panel.parameters()
+        sham = (panel.sham, panel.sham_sweep.currentData()) if panel.sham else None
+        sham_cache = self.sham_cache
+
+        def loaded(result):
+            if revision == self._infusion_revision:
+                panel.display(result)
+                self.status_label.setText("Infusion comparison ready.")
+
+        def failed(message):
+            if revision == self._infusion_revision:
+                panel.clear(message)
+
+        def cancelled():
+            failed("Infusion comparison cancelled. Update to retry.")
+            self.status_label.setText("Infusion comparison cancelled.")
+
+        self._job(lambda cancel, progress: compare_infusions(preview, params, sham, cancel, progress, sham_cache=sham_cache),
+                  loaded, cancelled, failed)
+
+    def _clear_infusion_bleach_comparison(self, message=None):
+        self._infusion_bleach_comp_revision += 1
+        panel = self.infusion_panel.bleach_comparison
+        if message is None:
+            panel.clear()
+        else:
+            panel.clear(message)
+
+    def _infusion_bleach_comp_changed(self):
+        self._clear_infusion_bleach_comparison("Inputs changed. Click Fit & compare to recalculate.")
+        self._save_preferences()
+
+    def compute_infusion_bleach_comparison(self):
+        if self.preview is None or self.dirty or self.job is not None or self._closing:
+            return
+        preview = self.preview
+        panel = self.infusion_panel.bleach_comparison
+        try:
+            params = panel.parameters()
+        except ValueError as exc:
+            self._clear_infusion_bleach_comparison(str(exc))
+            self._error(str(exc))
+            return
+        self._clear_infusion_bleach_comparison("Fitting drug and sham baseline curves…")
+        revision = self._infusion_bleach_comp_revision
+        sham = (self.infusion_panel.sham, self.infusion_panel.sham_sweep.currentData()) if self.infusion_panel.sham else None
+        sham_cache = self.sham_cache
+
+        def loaded(result):
+            if revision == self._infusion_bleach_comp_revision:
+                panel.display(result)
+                self._save_preferences()
+                self.status_label.setText("Infusion bleaching comparison ready.")
+
+        def failed(message):
+            if revision == self._infusion_bleach_comp_revision:
+                panel.clear(message)
+
+        def cancelled():
+            failed("Infusion bleaching comparison cancelled. Click Fit & compare to retry.")
+            self.status_label.setText("Infusion bleaching comparison cancelled.")
+
+        self._job(
+            lambda cancel, progress: compare_infusion_bleach(
+                preview, params, sham, cancel, progress, sham_cache=sham_cache
+            ),
+            loaded,
+            cancelled,
+            failed,
+        )
+
+    def _clear_infusion_bleach(self, message=None):
+        self._bleach_revision += 1
+        if message is None:
+            self.bleach_panel.clear()
+        else:
+            self.bleach_panel.clear(message)
+
+    def _bleach_changed(self):
+        self._clear_infusion_bleach("Inputs changed. Click Fit bleaching curve to recalculate.")
+        self._save_preferences()
+
+    def compute_infusion_bleach(self):
+        if self.preview is None or self.dirty or self.job is not None or self._closing:
+            return
+        preview, panel = self.preview, self.bleach_panel
+        try:
+            params = panel.parameters()
+        except ValueError as exc:
+            self._clear_infusion_bleach(str(exc))
+            self._error(str(exc))
+            return
+        self._clear_infusion_bleach("Fitting baseline curve…")
+        revision = self._bleach_revision
+
+        def loaded(result):
+            if revision == self._bleach_revision:
+                panel.display(result)
+                self._save_preferences()
+                self.status_label.setText("Infusion bleaching fit ready.")
+
+        def failed(message):
+            if revision == self._bleach_revision:
+                panel.clear(message)
+
+        def cancelled():
+            failed("Infusion bleaching fit cancelled. Click Fit bleaching curve to retry.")
+            self.status_label.setText("Infusion bleaching fit cancelled.")
+
+        self._job(lambda cancel, progress: analyze_infusion_bleach(preview, params, cancel, progress),
+                  loaded, cancelled, failed)
+
+    def _stop_decoder(self):
+        if self.decoder:
+            self.decoder.stop()
+            self.retired_decoders.append(self.decoder)
+            self.decoder = None
+        for decoder in self.retired_decoders[:]:
+            if decoder.isFinished():
+                self.retired_decoders.remove(decoder)
+                decoder.deleteLater()
+
+    def _request_qc(self):
+        self._qc_revision += 1
+        self._qc_pending = self.preview is not None and self.qc_panel.center is not None and not self.dirty and not self._closing
+        if not self._qc_pending or self.job is not None:
+            return
+        self._qc_pending = False
+        revision = self._qc_revision
+        preview = self.preview
+        center, before, after = self.qc_panel.center, self.qc_panel.before.value(), self.qc_panel.after.value()
+        def loaded(result):
+            if revision == self._qc_revision:
+                self.qc_panel.display(result)
+        self._job(lambda cancel, progress: event_trace(preview, center, before, after, cancel), loaded,
+                  lambda: self.qc_panel.summary.setText("QC loading cancelled. Select an event to retry."))
+
+    def _tab_changed(self, *_):
+        if self.plot_tabs.currentWidget() is self.qc_panel and self.qc_panel.center is not None:
+            self.seek(self.qc_panel.center)
+
+    def _play_qc(self, start, end):
+        self.pause()
+        self.seek(start)
+        self.toggle_play()
+        self._play_end = end
+
+    def _frames(self, decoder, token, frames):
+        if decoder is not self.decoder or (not self.playing and token != self.video_token):
+            return
+        self.displayed_video_token = token
+        for channel, index, image, message in frames:
+            panel = self.video_panels[channel]
+            if image is None:
+                panel.show_message(message)
+            else:
+                panel.show_frame(image)
+            self.frame_labels[channel].setText(f"Camera {channel}  ·  frame {index + 1:,}" if index >= 0 else f"Camera {channel}")
+
+    def seek(self, seconds):
+        if not self.preview:
+            return
+        self.current_time = float(np.clip(seconds, 0, self.preview.raw.duration))
+        self.play_origin = self.current_time
+        self.play_wall = time.perf_counter()
+        self._display_time()
+
+    def _display_time(self):
+        for cursor in self.cursors.values():
+            cursor.setValue(self.current_time)
+        self.channel_panel.set_time(self.current_time)
+        self.overview_native.set_time(self.current_time)
+        self.qc_panel.set_time(self.current_time)
+        self.infusion_panel.set_time(self.current_time)
+        self.bleach_panel.set_time(self.current_time)
+        for control, value in ((self.slider, int(self.current_time / self.preview.raw.duration * 1000000)),
+                               (self.time_spin, self.current_time)):
+            control.blockSignals(True)
+            control.setValue(value)
+            control.blockSignals(False)
+        if self.decoder:
+            self.video_token += 1
+            self.decoder.request(self.video_token, self.current_time)
+
+    def _slider_seek(self, value):
+        if self.preview:
+            self.seek(value / 1000000 * self.preview.raw.duration)
+
+    def _plot_clicked(self, event):
+        if not self.preview or event.button() != QtCore.Qt.MouseButton.LeftButton:
+            return
+        for plot in self.plots.values():
+            if plot.isVisible() and plot.vb.sceneBoundingRect().contains(event.scenePos()):
+                self.seek(plot.vb.mapSceneToView(event.scenePos()).x())
+                return
+
+    def toggle_play(self):
+        if not self.preview or self.job:
+            return
+        if self.playing:
+            self.pause()
+        else:
+            if self.current_time >= self.preview.raw.duration:
+                self.seek(0)
+            self.playing = True
+            self.play_origin, self.play_wall = self.current_time, time.perf_counter()
+            self.play_button.setText("Ⅱ Pause")
+
+    def pause(self):
+        self.playing = False
+        self._play_end = None
+        if hasattr(self, "play_button"):
+            self.play_button.setText("▶ Play")
+
+    def _speed_changed(self):
+        self.play_origin, self.play_wall = self.current_time, time.perf_counter()
+
+    def _tick(self):
+        if self.playing and self.preview:
+            value = self.play_origin + (time.perf_counter() - self.play_wall) * self.speed_box.currentData()
+            end = self._play_end if self._play_end is not None else self.preview.raw.duration
+            self.current_time = min(value, end)
+            self._display_time()
+            if value >= end:
+                self.pause()
+
+    def fit_traces(self):
+        if self.preview:
+            self.channel_panel.fit()
+            self.overview_native.fit()
+            self.infusion_panel.fit()
+            self.bleach_panel.fit()
+            self.plots["envelope"].setXRange(0, self.preview.raw.duration, padding=.01)
+            self._fit_signal_y("envelope", self.preview.processed.envelope)
+            if self.preview.green_processed is not None:
+                self._fit_signal_y("green_envelope", self.preview.green_processed.envelope)
+            for name in ("piezo", "raw"):
+                self.plots[name].enableAutoRange(axis="y", enable=True)
+
+    def _fit_signal_y(self, key, values):
+        result = self.preview.processed
+        inside = ((result.time_s >= result.edge_margin_s) &
+                  (result.time_s <= self.preview.raw.duration - result.edge_margin_s) & np.isfinite(values))
+        selected = values[inside]
+        if not len(selected):
+            selected = values[np.isfinite(values)]
+        if len(selected):
+            low, high = float(np.min(selected)), float(np.max(selected))
+            pad = max((high - low) * .15, abs(high) * .001, 1e-6)
+            self.plots[key].setYRange(low - pad, high + pad, padding=0)
+
+    def _toggle_optional(self):
+        if not hasattr(self, "plots"):
+            return
+        red = self.overview_checks["red"].isChecked()
+        green_available = self.preview is not None and self.preview.green_processed is not None
+        self.overview_checks["green"].setEnabled(green_available)
+        green = self.overview_checks["green"].isChecked() and green_available
+        for key, visible in (("envelope", red), ("green_envelope", green),
+                             ("syringe", self.overview_checks["syringe"].isChecked()), ("piezo", self.overview_checks["piezo"].isChecked())):
+            self.plots[key].setVisible(visible)
+        self.curves["raw"].setVisible(red)
+        self.curves["green_raw"].setVisible(green)
+        for key, checked in (("raw", self.raw_check.isChecked()), ("sync", self.sync_check.isChecked())):
+            self.plots[key].setVisible(checked)
+        native_count = len(self.overview_native.plots)
+        last = "" if native_count else next((key for key in reversed(self.plots) if self.plots[key].isVisible()), "")
+        for key, plot in self.plots.items():
+            plot.setLabel("bottom", "WaveSurfer time" if key == last else "", units="s" if key == last else None)
+            # Keep common-axis ticks; use the full label only on the last plot.
+        self.graphics.setMinimumHeight(max(240, 110 * (sum(plot.isVisible() for plot in self.plots.values()) + native_count) + 25))
+        self._update_raw()
+
+    def _update_raw(self, *_):
+        if not self.preview or not self.raw_check.isChecked():
+            return
+        raw = self.preview.raw
+        low, high = self.plots["envelope"].viewRange()[0]
+        start = max(0, int(low * raw.recording.fs))
+        end = min(len(raw.fp), max(start + 1, int(high * raw.recording.fs) + 1))
+        if end <= start:
+            return
+        for name, source in (("raw", raw.fp), ("green_raw", raw.green_fp)):
+            if source is None:
+                self.curves[name].setData([], [])
+            else:
+                self._raw_curve(name, source[start:end], start, raw.recording.fs)
+
+    def _raw_curve(self, name, values, start, rate):
+        # Preserve minima and maxima in each display bin; never blindly stride a carrier.
+        width = max(1, int(np.ceil(len(values) / 3000)))
+        if width > 1:
+            n = len(values) // width
+            blocks = values[:n * width].reshape(n, width)
+            bases = np.arange(n) * width
+            indexes = np.sort(np.concatenate((bases + np.argmin(blocks, axis=1), bases + np.argmax(blocks, axis=1), np.arange(n * width, len(values)))))
+        else:
+            indexes = np.arange(len(values))
+        self.curves[name].setData((indexes + start) / rate, values[indexes])
+
+    def export(self):
+        if not self.preview or self.dirty or self.job:
+            return
+        preview = self.preview
+        reward, lick, infusion = self.reward_result, self.lick_result, self.infusion_panel.result
+        tone = self.tone_panel.result
+        bleach = self.bleach_panel.result
+        bleach_comparison = self.infusion_panel.bleach_comparison.result
+        self._job(lambda cancel, progress: export_result(PROJECT_ROOT / "exports", preview.raw, preview.session,
+                  preview.processed, preview.params, preview.alignment, cancel, progress, reward=reward, lick=lick,
+                  green=preview.green_processed, infusion=infusion, tone=tone, infusion_bleach=bleach,
+                  infusion_bleach_comparison=bleach_comparison),
+                  lambda path: self.status_label.setText(f"Export saved: {path}"))
+
+    def closeEvent(self, event):
+        self._closing = True
+        self.pause()
+        self.cancel_job()
+        self._stop_decoder()
+        threads = self.retired_decoders + ([self.job] if self.job else [])
+        for panel in (self.channel_panel, self.overview_native):
+            channel_worker = panel.shutdown()
+            if channel_worker:
+                threads.append(channel_worker)
+        if any(thread.isRunning() for thread in threads):
+            event.ignore()
+            self.status_label.setText("Closing workers and releasing videos…")
+            QtCore.QTimer.singleShot(100, self.close)
+        else:
+            self.timer.stop()
+            self.sham_cache.clear()
+            event.accept()

@@ -1,0 +1,4 @@
+# Only the additional dependency needed by the existing rig environment.
+# Install using rig Python: python -m pip install --no-deps -r requirements.txt
+# Existing NumPy, h5py, PySide6, pyqtgraph, OpenCV and matplotlib are retained.
+scipy==1.15.3

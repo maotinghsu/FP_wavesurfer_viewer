@@ -1,0 +1,9 @@
+__pycache__/
+.pytest_cache/
+.pytest_tmp/
+settings.json
+exports/
+logs/
+MTH171/
+Example/
+*.pyc
