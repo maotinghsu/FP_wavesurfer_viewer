@@ -81,12 +81,19 @@ def main():
         warm_exp2_s = round(time.perf_counter() - t2, 4)
         assert mp.result is not None
 
-        # Render Within-Mouse (normal + compact)
+        # Render Within-Mouse (Smoothed normal + compact, plus Before smoothing normal without refitting)
         mp.view_tabs.setCurrentIndex(0)
+        mp.within_trace_mode.setCurrentIndex(mp.within_trace_mode.findData("smoothed"))
         for fname, (w, h) in (("within_normal.png", (1380, 940)), ("within_compact.png", (900, 700))):
             window.resize(w, h)
             QtTest.QTest.qWait(150)
             assert window.grab().save(str(output / fname))
+
+        mp.within_trace_mode.setCurrentIndex(mp.within_trace_mode.findData("raw"))
+        window.resize(1380, 940)
+        QtTest.QTest.qWait(150)
+        assert window.grab().save(str(output / "within_raw_normal.png"))
+        mp.within_trace_mode.setCurrentIndex(mp.within_trace_mode.findData("smoothed"))
 
         # Render Across-Mice + Subtracted Across-Mice (normal + compact)
         mp.view_tabs.setCurrentIndex(1)

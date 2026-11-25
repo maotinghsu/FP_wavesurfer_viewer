@@ -1191,6 +1191,20 @@ class InfusionBleachPanel(W.QWidget):
         _populate_bleach_controls(self, params, "Fit bleaching curve")
         layout.addWidget(self.controls)
 
+        trace_row = W.QHBoxLayout()
+        trace_row.setContentsMargins(0, 0, 0, 0)
+        trace_row.setSpacing(6)
+        trace_row.addWidget(W.QLabel("Trace"))
+        self.trace_mode = W.QComboBox()
+        for key, label in (("smoothed", "Smoothed"), ("raw", "Before smoothing"), ("both", "Overlay both")):
+            self.trace_mode.addItem(label, key)
+        self.trace_mode.setEnabled(False)
+        self.trace_mode.setToolTip("Set Smooth > 0 s and fit to switch between smoothed and before-smoothing traces.")
+        self.trace_mode.currentIndexChanged.connect(lambda *_: self._update_corrected_view(fit_y=True))
+        trace_row.addWidget(self.trace_mode)
+        trace_row.addStretch(1)
+        layout.addLayout(trace_row)
+
         self.summary = W.QLabel()
         self.summary.setWordWrap(True)
         self.summary.setTextFormat(QtCore.Qt.TextFormat.PlainText)
@@ -1269,6 +1283,7 @@ class InfusionBleachPanel(W.QWidget):
     def clear(self, message="Load a recording, then click Fit bleaching curve."):
         self.result = None
         self.time_origin_s = 0.0
+        self.trace_mode.setEnabled(False)
         for curve in (self.envelope_curve, self.f0_curve, self.corrected_raw_curve, self.corrected_smooth_curve):
             curve.setData([], [])
         for region in (*self.baseline_regions, *self.edge_regions):
@@ -1280,6 +1295,41 @@ class InfusionBleachPanel(W.QWidget):
         self.summary.setText(message)
         self.summary.setToolTip("")
 
+    def _update_corrected_view(self, fit_y: bool = False):
+        result = self.result
+        if result is None:
+            return
+        x = result.time_s - result.time_origin_s
+        display = result.display_values
+        smoothed = result.smoothed_display
+        metric_name = "Z-score" if result.params.signal == "z" else "ΔF/F₀ (%)"
+        mode = self.trace_mode.currentData() or "smoothed"
+        self.corrected_plot.legend.clear()
+        if smoothed is not None and mode == "both":
+            self.corrected_raw_curve.setPen(pg.mkPen((20, 126, 136, 90), width=1))
+            self.corrected_raw_curve.setData(x, display, connect="finite")
+            self.corrected_smooth_curve.setData(x, smoothed, connect="finite")
+            self.corrected_plot.legend.addItem(self.corrected_raw_curve, f"Full-rate {metric_name}")
+            self.corrected_plot.legend.addItem(self.corrected_smooth_curve, f"Smoothed ({result.params.smooth_s:g} s)")
+        elif smoothed is not None and mode == "smoothed":
+            self.corrected_raw_curve.setData([], [])
+            self.corrected_smooth_curve.setData(x, smoothed, connect="finite")
+            self.corrected_plot.legend.addItem(self.corrected_smooth_curve, f"Smoothed ({result.params.smooth_s:g} s)")
+        else:
+            self.corrected_raw_curve.setPen(pg.mkPen("#147e88", width=1.4))
+            self.corrected_raw_curve.setData(x, display, connect="finite")
+            self.corrected_smooth_curve.setData([], [])
+            label = f"{metric_name} (before smoothing)" if smoothed is not None else metric_name
+            self.corrected_plot.legend.addItem(self.corrected_raw_curve, label)
+        if fit_y:
+            mask = _interior_mask(result)
+            corr_entries = []
+            if smoothed is None or mode in ("raw", "both"):
+                corr_entries.append((display, mask))
+            if smoothed is not None and mode in ("smoothed", "both"):
+                corr_entries.append((smoothed, mask))
+            _fit_interior_y(self.corrected_plot, corr_entries)
+
     def display(self, result: InfusionBleachAnalysis):
         self.result = result
         self.time_origin_s = result.time_origin_s
@@ -1289,21 +1339,9 @@ class InfusionBleachPanel(W.QWidget):
         self.envelope_curve.setData(x, result.envelope, connect="finite")
         self.f0_curve.setData(x, result.predicted_f0, connect="finite")
 
-        display = result.display_values
-        smoothed = result.smoothed_display
         metric_name = "Z-score" if result.params.signal == "z" else "ΔF/F₀ (%)"
-        self.corrected_plot.legend.clear()
-        if smoothed is not None:
-            self.corrected_raw_curve.setPen(pg.mkPen((20, 126, 136, 90), width=1))
-            self.corrected_raw_curve.setData(x, display, connect="finite")
-            self.corrected_smooth_curve.setData(x, smoothed, connect="finite")
-            self.corrected_plot.legend.addItem(self.corrected_raw_curve, f"Full-rate {metric_name}")
-            self.corrected_plot.legend.addItem(self.corrected_smooth_curve, f"Smoothed ({result.params.smooth_s:g} s)")
-        else:
-            self.corrected_raw_curve.setPen(pg.mkPen("#147e88", width=1.4))
-            self.corrected_raw_curve.setData(x, display, connect="finite")
-            self.corrected_smooth_curve.setData([], [])
-            self.corrected_plot.legend.addItem(self.corrected_raw_curve, metric_name)
+        self.trace_mode.setEnabled(result.smoothed_display is not None)
+        self._update_corrected_view(fit_y=False)
 
         self.fit_plot.setLabel("left", f"{result.params.fp_color.capitalize()} FP", units=result.fp_units)
         self.corrected_plot.setLabel("left", metric_name)
@@ -1347,9 +1385,13 @@ class InfusionBleachPanel(W.QWidget):
         mask = _interior_mask(self.result)
         self.fit_plot.setXRange(-origin, self.result.duration_s - origin, padding=.01)
         _fit_interior_y(self.fit_plot, [(self.result.envelope, mask), (self.result.predicted_f0, mask)])
-        corr_entries = [(self.result.display_values, mask)]
-        if self.result.smoothed_display is not None:
-            corr_entries.append((self.result.smoothed_display, mask))
+        mode = self.trace_mode.currentData() or "smoothed"
+        smoothed = self.result.smoothed_display
+        corr_entries = []
+        if smoothed is None or mode in ("raw", "both"):
+            corr_entries.append((self.result.display_values, mask))
+        if smoothed is not None and mode in ("smoothed", "both"):
+            corr_entries.append((smoothed, mask))
         _fit_interior_y(self.corrected_plot, corr_entries)
 
     def set_time(self, seconds: float):

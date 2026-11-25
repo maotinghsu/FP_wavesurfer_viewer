@@ -96,7 +96,9 @@ def test_auto_suggestion_colors_and_dataset_roundtrip(tmp_path):
         InfusionEntry("e1", existing_h5, "sweep_0001", "M1", "Saline", True),
         InfusionEntry("e2", missing_h5, "sweep_0001", "M2", "Cocaine", True),
     ]
-    params = MultiInfusionParameters(model="linear", reference_drug="Saline", show_subtracted=True)
+    params = MultiInfusionParameters(model="linear", reference_drug="Saline", show_subtracted=True, trace_display="raw")
+    with pytest.raises(ValueError, match="Unknown trace display mode"):
+        MultiInfusionParameters(trace_display="invalid").validate()
     proc = Parameters(output_hz=20.0, lowpass_hz=5.0)
     ds_path = tmp_path / "dataset.json"
     save_dataset(ds_path, entries, params, proc)
@@ -309,17 +311,32 @@ def test_gui_isolated_infusion_multi_mode_and_export(app, tmp_path, monkeypatch)
         assert mp.export_button.isEnabled()
         assert mp.mouse_box.count() == 2
 
-        # Within-mouse view: switch mouse and toggle subtraction without refitting.
+        # Within-mouse view: verify separate Smoothed / Before smoothing / Overlay both modes without refitting.
         res_obj = mp.result
-        assert len(mp._within_drug_curves) > 0
+        assert mp.within_trace_mode.isEnabled() and mp.within_trace_mode.currentData() == "smoothed"
+        assert len(mp._within_drug_curves) == 2  # Smoothed only: 1 curve per drug
+        mp.within_trace_mode.setCurrentIndex(mp.within_trace_mode.findData("raw"))
+        assert mp.result is res_obj
+        assert mp.across_trace_mode.currentData() == "raw"
+        assert len(mp._within_drug_curves) == 2  # Before smoothing only: 1 curve per drug
+        raw_y = mp._within_drug_curves[0].yData
+        assert np.allclose(raw_y, res_obj.mouse_drug_traces[("M1", "Cocaine")].dff, equal_nan=True)
+        mp.within_trace_mode.setCurrentIndex(mp.within_trace_mode.findData("both"))
+        assert len(mp._within_drug_curves) == 4  # Overlay both: 2 curves per drug
+        mp.within_trace_mode.setCurrentIndex(mp.within_trace_mode.findData("smoothed"))
         mp.mouse_box.setCurrentIndex(1)
         mp.within_subtract_check.setChecked(True)
         assert mp.result is res_obj
 
-        # Across-mice view: verify SEM FillBetweenItem paths, individual mice toggle, drug checkboxes.
+        # Across-mice view: verify SEM FillBetweenItem paths, trace_display switch, individual mice, drug checkboxes.
         mp.view_tabs.setCurrentIndex(1)
         assert mp.across_subtract_check.isChecked()
         mp.across_subtract_check.setChecked(False)
+        mp.across_trace_mode.setCurrentIndex(mp.across_trace_mode.findData("raw"))
+        assert mp.within_trace_mode.currentData() == "raw"
+        assert np.allclose(mp._across_items[5].yData, res_obj.drug_summaries["Cocaine"].mean_dff, equal_nan=True)
+        mp.across_trace_mode.setCurrentIndex(mp.across_trace_mode.findData("smoothed"))
+        assert np.allclose(mp._across_items[5].yData, res_obj.drug_summaries["Cocaine"].smoothed_mean_dff, equal_nan=True)
         mp.show_mice_check.setChecked(False)
         mp.show_mice_check.setChecked(True)
         assert set(mp.drug_checks) == {"Cocaine", "Saline"}
@@ -345,7 +362,9 @@ def test_gui_isolated_infusion_multi_mode_and_export(app, tmp_path, monkeypatch)
         assert meta["drugs"] == ["Cocaine", "Saline"]
         assert (export_dir / "mouse_traces" / "M1__Cocaine.csv").is_file()
 
-        assert load_infusion_multi_settings(settings_path).reference_drug == "Saline"
+        saved_multi = load_infusion_multi_settings(settings_path)
+        assert saved_multi.reference_drug == "Saline"
+        assert saved_multi.trace_display == "smoothed"
         assert [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths] == before_stamps
     finally:
         window.close()

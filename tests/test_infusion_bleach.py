@@ -273,7 +273,20 @@ def test_infusion_bleach_tab_gui_export_and_seek(app, example, tmp_path, monkeyp
         assert panel.result.params.model == "exp2_offset"
         assert panel.result.params.signal == "z"
         assert panel.result.time_origin_s == pytest.approx(4.0)
+        assert panel.trace_mode.isEnabled() and panel.trace_mode.currentData() == "smoothed"
         assert len(panel.corrected_smooth_curve.yData) > 0
+        assert len(panel.corrected_raw_curve.yData or []) == 0
+
+        # Non-refitting switch between Smoothed, Before smoothing, and Overlay both.
+        res_keep = panel.result
+        panel.trace_mode.setCurrentIndex(panel.trace_mode.findData("raw"))
+        assert panel.result is res_keep
+        assert len(panel.corrected_raw_curve.yData) > 0
+        assert len(panel.corrected_smooth_curve.yData or []) == 0
+        panel.trace_mode.setCurrentIndex(panel.trace_mode.findData("both"))
+        assert len(panel.corrected_raw_curve.yData) > 0
+        assert len(panel.corrected_smooth_curve.yData) > 0
+        panel.trace_mode.setCurrentIndex(panel.trace_mode.findData("smoothed"))
 
         # Seeking in infusion-aligned mode shifts cursor to relative seconds (t - 4.0) and preserves seek_requested.
         window.seek(5.5)

@@ -66,6 +66,12 @@ GRID_MODES = (
     ("custom", "Custom window"),
 )
 
+TRACE_DISPLAY_MODES = (
+    ("smoothed", "Smoothed"),
+    ("raw", "Before smoothing"),
+    ("both", "Overlay both"),
+)
+
 _GENERIC_FOLDERS = {
     "wavesurfer", "data", "example", "examples", "exports",
     "desktop", "videos", "recordings", "tmp", "temp",
@@ -184,6 +190,7 @@ class MultiInfusionParameters:
     reference_drug: str = ""
     show_subtracted: bool = False
     show_individual_mice: bool = True
+    trace_display: str = "smoothed"
 
     def validate(self) -> None:
         if self.analysis_mode not in {k for k, _ in ANALYSIS_MODES}:
@@ -218,6 +225,8 @@ class MultiInfusionParameters:
             raise ValueError("Unknown infusion epoch mode.")
         if type(self.show_subtracted) is not bool or type(self.show_individual_mice) is not bool:
             raise ValueError("Display flags must be boolean.")
+        if self.trace_display not in {k for k, _ in TRACE_DISPLAY_MODES}:
+            raise ValueError(f"Unknown trace display mode: {self.trace_display}")
 
 
 class MultiSweepCache:

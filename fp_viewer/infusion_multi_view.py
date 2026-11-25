@@ -1,6 +1,7 @@
 """Isolated full-window UI for multi-drug and multi-mouse infusion FP comparisons."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import re
 
@@ -14,6 +15,7 @@ from .infusion_bleach import BASELINE_WINDOW_MODES, BLEACH_MODELS, BLEACH_SIGNAL
 from .infusion_multi import (
     ANALYSIS_MODES,
     GRID_MODES,
+    TRACE_DISPLAY_MODES,
     EntryResult,
     InfusionEntry,
     MultiInfusionParameters,
@@ -485,6 +487,18 @@ class InfusionMultiPanel(W.QWidget):
         self.within_subtract_check.setChecked(p.show_subtracted)
         self.within_subtract_check.toggled.connect(lambda checked: self._sync_subtract_toggle(checked, source="within"))
         bar.addWidget(self.within_subtract_check)
+
+        bar.addWidget(W.QLabel("Trace"))
+        self.within_trace_mode = W.QComboBox()
+        for key, label in TRACE_DISPLAY_MODES:
+            self.within_trace_mode.addItem(label, key)
+        self.within_trace_mode.setCurrentIndex(max(0, self.within_trace_mode.findData(p.trace_display)))
+        self.within_trace_mode.setEnabled(False)
+        self.within_trace_mode.setToolTip("Set Display smooth > 0 s and run comparison to switch between smoothed and before-smoothing traces.")
+        self.within_trace_mode.currentIndexChanged.connect(
+            lambda *_: self._sync_trace_display(self.within_trace_mode.currentData(), source="within")
+        )
+        bar.addWidget(self.within_trace_mode)
         bar.addStretch(1)
 
         self.within_fit_button = W.QPushButton("Fit view")
@@ -584,6 +598,18 @@ class InfusionMultiPanel(W.QWidget):
         self.across_subtract_check.setChecked(p.show_subtracted)
         self.across_subtract_check.toggled.connect(lambda checked: self._sync_subtract_toggle(checked, source="across"))
         bar.addWidget(self.across_subtract_check)
+
+        bar.addWidget(W.QLabel("Trace"))
+        self.across_trace_mode = W.QComboBox()
+        for key, label in TRACE_DISPLAY_MODES:
+            self.across_trace_mode.addItem(label, key)
+        self.across_trace_mode.setCurrentIndex(max(0, self.across_trace_mode.findData(p.trace_display)))
+        self.across_trace_mode.setEnabled(False)
+        self.across_trace_mode.setToolTip("Set Display smooth > 0 s and run comparison to switch between smoothed and before-smoothing traces.")
+        self.across_trace_mode.currentIndexChanged.connect(
+            lambda *_: self._sync_trace_display(self.across_trace_mode.currentData(), source="across")
+        )
+        bar.addWidget(self.across_trace_mode)
         bar.addStretch(1)
 
         self.across_fit_button = W.QPushButton("Fit view")
@@ -716,6 +742,7 @@ class InfusionMultiPanel(W.QWidget):
             reference_drug=self.reference_drug.currentData() or "",
             show_subtracted=self.across_subtract_check.isChecked(),
             show_individual_mice=self.show_mice_check.isChecked(),
+            trace_display=self.across_trace_mode.currentData() or "smoothed",
         )
 
     def apply_loaded_dataset(
@@ -753,6 +780,8 @@ class InfusionMultiPanel(W.QWidget):
             self.within_subtract_check.setChecked(params.show_subtracted)
             self.across_subtract_check.setChecked(params.show_subtracted)
             self.show_mice_check.setChecked(params.show_individual_mice)
+            self.within_trace_mode.setCurrentIndex(max(0, self.within_trace_mode.findData(params.trace_display)))
+            self.across_trace_mode.setCurrentIndex(max(0, self.across_trace_mode.findData(params.trace_display)))
         finally:
             self._updating_controls = False
 
@@ -943,6 +972,8 @@ class InfusionMultiPanel(W.QWidget):
     def clear_results(self, message: str = "Add H5 recordings and click Run comparison.") -> None:
         self.result = None
         self.export_button.setEnabled(False)
+        for combo in (self.within_trace_mode, self.across_trace_mode):
+            combo.setEnabled(False)
         self._clear_within_plots(message)
         self._clear_across_plots(message)
 
@@ -1035,6 +1066,12 @@ class InfusionMultiPanel(W.QWidget):
             else:
                 chk.setText("Subtract reference")
 
+        has_smooth = result.params.smooth_s > 0.0
+        for combo in (self.within_trace_mode, self.across_trace_mode):
+            with QtCore.QSignalBlocker(combo):
+                combo.setCurrentIndex(max(0, combo.findData(result.params.trace_display)))
+                combo.setEnabled(has_smooth)
+
         # Populate Drug visibility checkboxes on Across-Mice tab
         for box in self.drug_checks.values():
             box.setParent(None)
@@ -1063,16 +1100,26 @@ class InfusionMultiPanel(W.QWidget):
         with QtCore.QSignalBlocker(other):
             other.setChecked(checked)
         if self.result is not None:
-            self.result.params = MultiInfusionParameters(**{**self.result.params.__dict__, "show_subtracted": checked})
+            self.result.params = replace(self.result.params, show_subtracted=checked)
+            self._render_within()
+            self._render_across()
+            self.settings_changed.emit()
+
+    def _sync_trace_display(self, mode: str | None, source: str) -> None:
+        if not mode:
+            return
+        other = self.across_trace_mode if source == "within" else self.within_trace_mode
+        with QtCore.QSignalBlocker(other):
+            other.setCurrentIndex(max(0, other.findData(mode)))
+        if self.result is not None:
+            self.result.params = replace(self.result.params, trace_display=mode)
             self._render_within()
             self._render_across()
             self.settings_changed.emit()
 
     def _individual_mice_toggled(self, checked: bool) -> None:
         if self.result is not None:
-            self.result.params = MultiInfusionParameters(
-                **{**self.result.params.__dict__, "show_individual_mice": checked}
-            )
+            self.result.params = replace(self.result.params, show_individual_mice=checked)
             self._render_across()
             self.settings_changed.emit()
 
@@ -1117,6 +1164,7 @@ class InfusionMultiPanel(W.QWidget):
 
         x_mins, x_maxs, y_arrays = [], [], []
         legend_notes: list[str] = []
+        trace_mode = self.within_trace_mode.currentData() or p.trace_display or "smoothed"
         for drug in res.drugs:
             tr = traces_src.get((mouse, drug))
             if tr is None or not len(tr.time_s):
@@ -1128,7 +1176,7 @@ class InfusionMultiPanel(W.QWidget):
             vals = tr.display_values(p.signal)
             sm = tr.smoothed_display(p.signal)
             interior = ~tr.filter_edge
-            if sm is not None:
+            if sm is not None and trace_mode == "both":
                 faint = pg.mkColor(color)
                 faint.setAlpha(65)
                 raw_curve = self.within_main_plot.plot(tr.time_s, vals, pen=pg.mkPen(faint, width=1.0), connect="finite")
@@ -1140,9 +1188,17 @@ class InfusionMultiPanel(W.QWidget):
                     c.setClipToView(True)
                     self._within_drug_curves.append(c)
                 y_arrays.extend([(vals, interior), (sm, interior)])
+            elif sm is not None and trace_mode == "smoothed":
+                sm_curve = self.within_main_plot.plot(
+                    tr.time_s, sm, pen=pg.mkPen(color, width=2.0), name=f"{label} ({p.smooth_s:g}s)", connect="finite"
+                )
+                sm_curve.setDownsampling(auto=True, method="peak")
+                sm_curve.setClipToView(True)
+                self._within_drug_curves.append(sm_curve)
+                y_arrays.append((sm, interior))
             else:
                 curve = self.within_main_plot.plot(
-                    tr.time_s, vals, pen=pg.mkPen(color, width=1.6), name=label, connect="finite"
+                    tr.time_s, vals, pen=pg.mkPen(color, width=1.5), name=label, connect="finite"
                 )
                 curve.setDownsampling(auto=True, method="peak")
                 curve.setClipToView(True)
@@ -1164,8 +1220,16 @@ class InfusionMultiPanel(W.QWidget):
             self.within_summary.setText(f"Mouse {mouse} has no paired '{p.reference_drug}' recording for subtraction.")
         else:
             mode_txt = "Whole-sweep bleaching" if p.analysis_mode == "bleach" else "Multi-infusion epochs"
+            if p.smooth_s > 0.0:
+                trace_txt = (
+                    f"Smoothed ({p.smooth_s:g} s)" if trace_mode == "smoothed"
+                    else "Before smoothing" if trace_mode == "raw"
+                    else f"Smoothed ({p.smooth_s:g} s) + raw"
+                )
+            else:
+                trace_txt = "Full-rate"
             self.within_summary.setText(
-                f"Mouse {mouse} · {mode_txt} · {p.fp_color.capitalize()} FP · Curves: {', '.join(legend_notes)}"
+                f"Mouse {mouse} · {mode_txt} · {p.fp_color.capitalize()} FP · {trace_txt} · Curves: {', '.join(legend_notes)}"
             )
 
     def _render_qc_plot(
@@ -1273,6 +1337,7 @@ class InfusionMultiPanel(W.QWidget):
         use_sub = self.across_subtract_check.isChecked() and bool(res.subtracted_summaries)
         groups = res.subtracted_summaries if use_sub else res.drug_summaries
         show_mice = self.show_mice_check.isChecked()
+        trace_mode = self.across_trace_mode.currentData() or p.trace_display or "smoothed"
 
         x_mins, x_maxs, y_arrays = [], [], []
         summary_parts: list[str] = []
@@ -1286,18 +1351,17 @@ class InfusionMultiPanel(W.QWidget):
             color = res.drug_colors.get(drug, "#1c7585")
             mean, sem = grp.display_mean_sem(p.signal)
             sm_mean, sm_sem = grp.smoothed_mean_sem(p.signal)
-            plot_mean, plot_sem = (sm_mean, sm_sem) if sm_mean is not None else (mean, sem)
+            use_smoothed = (sm_mean is not None) and (trace_mode != "raw")
+            plot_mean, plot_sem = (sm_mean, sm_sem) if use_smoothed else (mean, sem)
+            grp_int = ~grp.filter_edge
 
             if show_mice:
                 mouse_pen_col = pg.mkColor(color)
                 mouse_pen_col.setAlpha(85)
                 mouse_pen = pg.mkPen(mouse_pen_col, width=0.9)
                 for m_trace in grp.mouse_traces.values():
-                    m_vals = (
-                        m_trace.smoothed_display(p.signal)
-                        if m_trace.smoothed_display(p.signal) is not None
-                        else m_trace.display_values(p.signal)
-                    )
+                    m_sm = m_trace.smoothed_display(p.signal)
+                    m_vals = m_sm if (use_smoothed and m_sm is not None) else m_trace.display_values(p.signal)
                     m_curve = self.across_main_plot.plot(
                         m_trace.time_s, m_vals, pen=mouse_pen, connect="finite"
                     )
@@ -1305,6 +1369,17 @@ class InfusionMultiPanel(W.QWidget):
                     m_curve.setClipToView(True)
                     self._across_items.append(m_curve)
                     y_arrays.append((m_vals, ~m_trace.filter_edge))
+
+            if use_smoothed and trace_mode == "both":
+                faint_mean_col = pg.mkColor(color)
+                faint_mean_col.setAlpha(70)
+                raw_mean_curve = self.across_main_plot.plot(
+                    grp.time_s, mean, pen=pg.mkPen(faint_mean_col, width=1.0), connect="finite"
+                )
+                raw_mean_curve.setDownsampling(auto=True, method="peak")
+                raw_mean_curve.setClipToView(True)
+                self._across_items.append(raw_mean_curve)
+                y_arrays.append((mean, grp_int))
 
             # Transparent pens keep FillBetweenItem boundary paths active in pyqtgraph 0.14.
             lo_vals = plot_mean - plot_sem
@@ -1315,7 +1390,8 @@ class InfusionMultiPanel(W.QWidget):
             fill_col.setAlpha(45)
             band = pg.FillBetweenItem(lower, upper, brush=pg.mkBrush(fill_col))
             self.across_main_plot.addItem(band)
-            label = f"{drug} − {grp.reference_drug} (n={len(grp.mice)})" if grp.reference_drug else f"{drug} (n={len(grp.mice)})"
+            base_label = f"{drug} − {grp.reference_drug} (n={len(grp.mice)})" if grp.reference_drug else f"{drug} (n={len(grp.mice)})"
+            label = f"{base_label[:-1]}, {p.smooth_s:g}s)" if use_smoothed else base_label
             mean_curve = self.across_main_plot.plot(
                 grp.time_s, plot_mean, pen=pg.mkPen(color, width=2.3), name=label, connect="finite"
             )
@@ -1323,7 +1399,6 @@ class InfusionMultiPanel(W.QWidget):
                 item.setDownsampling(auto=True, method="peak")
                 item.setClipToView(True)
             self._across_items.extend([lower, upper, band, mean_curve])
-            grp_int = ~grp.filter_edge
             y_arrays.extend([(plot_mean, grp_int), (lo_vals, grp_int), (hi_vals, grp_int)])
             x_mins.append(float(grp.time_s[0]))
             x_maxs.append(float(grp.time_s[-1]))

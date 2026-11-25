@@ -214,7 +214,8 @@ def _plot_across_mice_png(path: Path, result: MultiInfusionResult) -> None:
     metric_label = "FP z-score" if p.signal == "z" else "ΔF/F₀ (%)"
 
     def _draw_panel(ax, groups: dict[str, DrugGroupSummary], title: str) -> None:
-        arrays: list[np.ndarray] = []
+        arrays: list[np.ndarray | tuple[np.ndarray, np.ndarray]] = []
+        trace_mode = p.trace_display or "smoothed"
         for drug in result.drugs:
             grp = groups.get(drug)
             if grp is None or not len(grp.time_s):
@@ -222,20 +223,26 @@ def _plot_across_mice_png(path: Path, result: MultiInfusionResult) -> None:
             color = result.drug_colors.get(drug, "#1c7585")
             mean, sem = grp.display_mean_sem(p.signal)
             sm_mean, sm_sem = grp.smoothed_mean_sem(p.signal)
-            plot_mean, plot_sem = (sm_mean, sm_sem) if sm_mean is not None else (mean, sem)
+            use_smoothed = (sm_mean is not None) and (trace_mode != "raw")
+            plot_mean, plot_sem = (sm_mean, sm_sem) if use_smoothed else (mean, sem)
+            grp_int = ~grp.filter_edge
             if p.show_individual_mice:
                 for tr in grp.mouse_traces.values():
-                    vals = tr.smoothed_display(p.signal) if tr.smoothed_display(p.signal) is not None else tr.display_values(p.signal)
+                    tr_sm = tr.smoothed_display(p.signal)
+                    vals = tr_sm if (use_smoothed and tr_sm is not None) else tr.display_values(p.signal)
                     ax.plot(tr.time_s, vals, lw=0.65, color=color, alpha=0.35)
                     arrays.append((vals, ~tr.filter_edge))
+            if use_smoothed and trace_mode == "both":
+                ax.plot(grp.time_s, mean, lw=0.65, color=color, alpha=0.32)
+                arrays.append((mean, grp_int))
             valid_sem = np.isfinite(plot_mean) & np.isfinite(plot_sem)
-            grp_int = ~grp.filter_edge
             if np.any(valid_sem):
                 lo, hi = plot_mean - plot_sem, plot_mean + plot_sem
                 ax.fill_between(grp.time_s, lo, hi, where=valid_sem, color=color, alpha=0.20, linewidth=0)
                 arrays.extend([(lo, grp_int), (hi, grp_int)])
             suffix = f" − {grp.reference_drug}" if grp.reference_drug else ""
-            ax.plot(grp.time_s, plot_mean, lw=1.8, color=color, label=f"{drug}{suffix} (n={len(grp.mice)})")
+            label = f"{drug}{suffix} (n={len(grp.mice)}, {p.smooth_s:g}s)" if use_smoothed else f"{drug}{suffix} (n={len(grp.mice)})"
+            ax.plot(grp.time_s, plot_mean, lw=1.8, color=color, label=label)
             arrays.append((plot_mean, grp_int))
         ax.axhline(0.0, color="#777777", ls="--", lw=0.9)
         ax.axvline(0.0, color="#d17a20", ls="--", lw=1.1)
@@ -274,8 +281,9 @@ def _plot_within_mice_png(path: Path, result: MultiInfusionResult) -> None:
     if n_mice == 1:
         axes = [axes]
     metric_label = "FP z-score" if p.signal == "z" else "ΔF/F₀ (%)"
+    trace_mode = p.trace_display or "smoothed"
     for ax, mouse in zip(axes, mice):
-        arrays: list[np.ndarray] = []
+        arrays: list[np.ndarray | tuple[np.ndarray, np.ndarray]] = []
         for drug in result.drugs:
             tr = result.mouse_drug_traces.get((mouse, drug))
             if tr is None or not len(tr.time_s):
@@ -284,10 +292,13 @@ def _plot_within_mice_png(path: Path, result: MultiInfusionResult) -> None:
             raw_vals = tr.display_values(p.signal)
             sm_vals = tr.smoothed_display(p.signal)
             interior = ~tr.filter_edge
-            if sm_vals is not None:
+            if sm_vals is not None and trace_mode == "both":
                 ax.plot(tr.time_s, raw_vals, lw=0.55, color=color, alpha=0.30)
                 ax.plot(tr.time_s, sm_vals, lw=1.7, color=color, label=f"{drug} ({p.smooth_s:g} s)")
                 arrays.extend([(raw_vals, interior), (sm_vals, interior)])
+            elif sm_vals is not None and trace_mode == "smoothed":
+                ax.plot(tr.time_s, sm_vals, lw=1.7, color=color, label=f"{drug} ({p.smooth_s:g} s)")
+                arrays.append((sm_vals, interior))
             else:
                 ax.plot(tr.time_s, raw_vals, lw=1.1, color=color, label=drug)
                 arrays.append((raw_vals, interior))
