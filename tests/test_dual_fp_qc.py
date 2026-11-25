@@ -1,3 +1,4 @@
+import csv
 from dataclasses import replace
 import json
 from shutil import copyfile
@@ -10,15 +11,23 @@ from PySide6 import QtCore
 
 from fp_viewer.channels import read_channel_traces
 from fp_viewer.data import inspect_h5
-from fp_viewer.export import export_result
+from fp_viewer.export import export_licks, export_result, export_rewards
 from fp_viewer.gui import MainWindow
 from fp_viewer.infusions import InfusionParameters, compare_infusions
 from fp_viewer.lick_qc import event_trace
-from fp_viewer.licks import analyze_licks, LickParameters
+from fp_viewer.licks import LickParameters, LickQCEdit, analyze_licks, apply_lick_qc, lick_event_key
 from fp_viewer.pipeline import Pipeline
 from fp_viewer.processing import Parameters, Cancelled, checkpoint
-from fp_viewer.rewards import analyze_rewards, RewardParameters
-from fp_viewer.settings import load_settings, load_view_settings, load_overview_settings, load_overview_native_settings, save_settings
+from fp_viewer.rewards import RewardParameters, analyze_rewards, apply_reward_qc
+from fp_viewer.settings import (
+    load_lick_qc_notes,
+    load_overview_native_settings,
+    load_overview_settings,
+    load_settings,
+    load_view_settings,
+    save_lick_qc_notes,
+    save_settings,
+)
 from fp_viewer.visual_check import wait_for
 
 
@@ -208,7 +217,7 @@ def test_dual_gui_qc_visibility_playback_and_stale_clear(app, dual_example, tmp_
         assert not native.plots
         window.native_toggle.setChecked(False)
         qc = window.qc_panel
-        window.plot_tabs.setCurrentWidget(qc)
+        window.plot_tabs.setCurrentWidget(window.lick_workspace)
         assert window.current_time == 1.125
         qc.event_box.setCurrentIndex(1)
         wait_for(lambda: window.job is None)
@@ -251,3 +260,244 @@ def test_dual_gui_qc_visibility_playback_and_stale_clear(app, dual_example, tmp_
         wait_for(lambda: not window.isVisible())
         window.deleteLater()
         QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_qc_filtering_recomputes_averages_and_preserves_auto_exclusions(dual_example):
+    path, folder, _ = dual_example
+    p = Pipeline().run(inspect_h5(path), "sweep_0001", folder, Parameters(green_enabled=True, piezo_channel=7))
+    rp = RewardParameters(source="alignment", signal="z", pre_s=.3, post_s=.5, bin_s=.1, fp_color="green")
+    base_reward = analyze_rewards(p.raw, p.session, p.green_processed, p.alignment, rp)
+    base_lick = analyze_licks(p.raw, p.session, p.green_processed, p.alignment, base_reward, LickParameters(.2, .4))
+
+    assert base_lick.groups["reward_first_lick"].dff.numbers == [1, 2, 3, 4]
+    ev2 = base_lick.groups["reward_first_lick"].events[1]
+    key2 = lick_event_key("reward_first_lick", ev2)
+
+    # Voluntary bouts here are all auto-excluded by reward_window_overlap.
+    v_ev1 = base_lick.groups["voluntary_bout"].events[0]
+    v_key1 = lick_event_key("voluntary_bout", v_ev1)
+
+    annotations = {
+        key2: LickQCEdit(exclude_lick=True, exclude_reward=True, note="grooming\nartifact"),
+        v_key1: LickQCEdit(exclude_lick=True, note="auto-excluded bout note"),
+    }
+    filtered_lick = apply_lick_qc(base_lick, annotations)
+    filtered_reward = apply_reward_qc(base_reward, annotations)
+
+    # Base objects are untouched.
+    assert base_lick.groups["reward_first_lick"].dff.numbers == [1, 2, 3, 4]
+    assert base_reward.dff.numbers == [1, 2, 3, 4]
+
+    # Lick averages exclude event 2 for both dff and z.
+    fg = filtered_lick.groups["reward_first_lick"]
+    assert fg.dff.numbers == [1, 3, 4]
+    assert fg.z.numbers == [1, 3, 4]
+    assert fg.events[1]["fp_status"] == "qc_excluded"
+    assert fg.events[1]["auto_fp_status"] == "included"
+    assert fg.events[1]["qc_excluded"] is True
+    assert fg.events[1]["qc_note"] == "grooming artifact"
+    expected_mean = base_lick.groups["reward_first_lick"].dff.trials[[0, 2, 3]].mean(axis=0)
+    expected_sem = base_lick.groups["reward_first_lick"].dff.trials[[0, 2, 3]].std(axis=0, ddof=1) / np.sqrt(3)
+    assert np.allclose(fg.dff.mean, expected_mean)
+    assert np.allclose(fg.dff.sem, expected_sem)
+
+    # Auto-excluded events keep their auto status while recording note/flag.
+    vg = filtered_lick.groups["voluntary_bout"]
+    assert vg.events[0]["fp_status"] == "reward_window_overlap"
+    assert vg.events[0]["auto_fp_status"] == "reward_window_overlap"
+    assert vg.events[0]["qc_excluded"] is True
+    assert vg.events[0]["qc_note"] == "auto-excluded bout note"
+
+    # Reward analysis excludes trial 2 from FP average and first-lick histogram.
+    assert filtered_reward.dff.numbers == [1, 3, 4]
+    assert filtered_reward.z.numbers == [1, 3, 4]
+    assert filtered_reward.trials[1]["fp_status"] == "qc_excluded"
+    assert filtered_reward.trials[1]["lick_status"] == "qc_excluded"
+    assert filtered_reward.trials[1]["auto_lick_status"] == "detected"
+    assert int(filtered_reward.lick_counts.sum()) == 3
+    assert set(filtered_reward.first_lick_times_s) == {1, 2, 3, 4}
+
+    # Physical reward mask in analyze_licks remains intact even if base_reward is checked.
+    assert len(base_lick.reward_mask_s) == len(base_reward.trials)
+
+    # Re-including restores exact original arrays; excluding all yields NaNs.
+    restored_lick = apply_lick_qc(base_lick, {})
+    assert np.allclose(restored_lick.groups["reward_first_lick"].dff.mean, base_lick.groups["reward_first_lick"].dff.mean)
+    all_excl = {
+        lick_event_key("reward_first_lick", e): LickQCEdit(exclude_lick=True)
+        for e in base_lick.groups["reward_first_lick"].events
+    }
+    empty_lick = apply_lick_qc(base_lick, all_excl)
+    assert empty_lick.groups["reward_first_lick"].dff.numbers == []
+    assert np.all(np.isnan(empty_lick.groups["reward_first_lick"].dff.mean))
+    assert np.all(np.isnan(empty_lick.groups["reward_first_lick"].dff.sem))
+
+
+def test_qc_notes_persistence_isolation_and_exports(dual_example, tmp_path):
+    path, folder, _ = dual_example
+    settings_path = tmp_path / "settings.json"
+    other_h5 = path.with_name("other.h5")
+    copyfile(path, other_h5)
+
+    notes_s1 = {"reward_first_lick|t:1.000000": LickQCEdit(exclude_lick=True, note="bad lick, \"quoted\"")}
+    notes_s2 = {"reward_first_lick|t:3.000000": LickQCEdit(exclude_reward=True, note="sweep 2 note")}
+    save_lick_qc_notes(path, "sweep_0001", notes_s1, settings_path)
+    save_lick_qc_notes(path, "sweep_0002", notes_s2, settings_path)
+    save_lick_qc_notes(other_h5, "sweep_0001", {"reward_first_lick|t:5.000000": LickQCEdit(note="other")}, settings_path)
+
+    assert load_lick_qc_notes(path, "sweep_0001", settings_path) == notes_s1
+    assert load_lick_qc_notes(path, "sweep_0002", settings_path) == notes_s2
+    assert load_lick_qc_notes(other_h5, "sweep_0001", settings_path) == {
+        "reward_first_lick|t:5.000000": LickQCEdit(note="other")
+    }
+
+    # Pruning empty entries and corrupt store recovery.
+    save_lick_qc_notes(path, "sweep_0001", {"x": LickQCEdit()}, settings_path)
+    assert load_lick_qc_notes(path, "sweep_0001", settings_path) == {}
+    assert load_lick_qc_notes(path, "sweep_0002", settings_path) == notes_s2
+    store = settings_path.with_name(f"{settings_path.stem}_lick_qc.json")
+    store.write_text("{broken json", encoding="utf-8")
+    assert load_lick_qc_notes(path, "sweep_0002", settings_path) == {}
+
+    # Export CSV / PNG / metadata provenance with QC columns and commas/quotes in notes.
+    p = Pipeline().run(inspect_h5(path), "sweep_0001", folder, Parameters(green_enabled=True, piezo_channel=7))
+    rp = RewardParameters(source="alignment", pre_s=.3, post_s=.5, bin_s=.1, fp_color="green")
+    base_reward = analyze_rewards(p.raw, p.session, p.green_processed, p.alignment, rp)
+    base_lick = analyze_licks(p.raw, p.session, p.green_processed, p.alignment, base_reward, LickParameters(.2, .4))
+    k1 = lick_event_key("reward_first_lick", base_lick.groups["reward_first_lick"].events[0])
+    edits = {k1: LickQCEdit(exclude_lick=True, exclude_reward=True, note='grooming, "artifact"')}
+    f_reward = apply_reward_qc(base_reward, edits)
+    f_lick = apply_lick_qc(base_lick, edits)
+
+    out = export_result(
+        tmp_path / "exports",
+        p.raw,
+        p.session,
+        p.processed,
+        p.params,
+        p.alignment,
+        reward=f_reward,
+        lick=f_lick,
+        green=p.green_processed,
+    )
+    with (out / "lick_events.csv").open(newline="", encoding="utf-8") as stream:
+        lick_rows = list(csv.DictReader(stream))
+    assert lick_rows[0]["fp_status"] == "qc_excluded"
+    assert lick_rows[0]["auto_fp_status"] == "included"
+    assert lick_rows[0]["qc_excluded"] == "True"
+    assert lick_rows[0]["qc_note"] == 'grooming, "artifact"'
+    with (out / "reward_trials.csv").open(newline="", encoding="utf-8") as stream:
+        reward_rows = list(csv.DictReader(stream))
+    assert reward_rows[0]["fp_status"] == "qc_excluded"
+    assert reward_rows[0]["lick_status"] == "qc_excluded"
+    assert reward_rows[0]["auto_lick_status"] == "detected"
+    assert reward_rows[0]["qc_note"] == 'grooming, "artifact"'
+    meta = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["reward_analysis"]["qc_excluded_trials"] == [1]
+    assert meta["lick_analysis"]["groups"]["reward_first_lick"]["qc_excluded_events"] == [1]
+    assert (out / "lick_summary.png").stat().st_size > 1000
+    assert (out / "reward_summary.png").stat().st_size > 1000
+
+
+def test_integrated_tab_qc_exclude_note_and_reload_persistence(app, dual_example, tmp_path):
+    path, _, _ = dual_example
+    stamp = (path.stat().st_size, path.stat().st_mtime_ns)
+    settings_path = tmp_path / "settings.json"
+    window = MainWindow(path, settings_path=settings_path, auto_discover=False)
+    window.show()
+    try:
+        window.scan()
+        wait_for(lambda: window.job is None)
+        window.green_enabled.setChecked(True)
+        window.extra_channels["piezo_channel"].setValue(7)
+        rp = window.reward_panel
+        rp.source.setCurrentIndex(rp.source.findData("alignment"))
+        rp.pre.setValue(.3)
+        rp.post.setValue(.5)
+        rp.bin_width.setValue(.1)
+        rp.fp_color.setCurrentIndex(rp.fp_color.findData("green"))
+        window.lick_panel.pre.setValue(.2)
+        window.lick_panel.post.setValue(.4)
+        window.apply()
+        wait_for(lambda: window.job is None)
+
+        # Single integrated tab instead of separate Lick-aligned FP and Lick QC tabs.
+        assert window.plot_tabs.count() == 6
+        window.plot_tabs.setCurrentWidget(window.lick_workspace)
+        assert window.lick_panel.isVisible() and window.qc_panel.isVisible()
+
+        qc = window.qc_panel
+        qc.event_box.setCurrentIndex(1)
+        wait_for(lambda: window.job is None)
+        assert qc.exclude_reward_check.isVisible()
+
+        # Toggling exclusion updates averages immediately without resetting event selection or trace.
+        qc.exclude_lick_check.setChecked(True)
+        assert window.lick_result.groups["reward_first_lick"].dff.numbers == [1, 3, 4]
+        assert window.reward_result.dff.numbers == [1, 2, 3, 4]
+        assert qc.event_box.currentIndex() == 1
+        assert "[EXCL: lick]" in qc.event_box.itemText(1)
+        assert len(qc.piezo_curve.xData) > 0
+
+        qc.exclude_reward_check.setChecked(True)
+        assert window.reward_result.dff.numbers == [1, 3, 4]
+        assert int(window.reward_result.lick_counts.sum()) == 3
+        assert "[EXCL: lick+reward]" in qc.event_box.itemText(1)
+
+        qc.note_edit.setText("false trigger")
+        qc.note_edit.editingFinished.emit()
+        assert "1 excluded · 1 note" in qc.qc_badge.text()
+
+        # Voluntary group hides reward exclusion checkbox.
+        qc.group.setCurrentIndex(1)
+        wait_for(lambda: window.job is None)
+        assert not qc.exclude_reward_check.isVisible()
+        qc.group.setCurrentIndex(0)
+        wait_for(lambda: window.job is None)
+
+        # Changing lick window preserves annotations.
+        window.lick_panel.pre.setValue(.25)
+        window.lick_panel.apply_button.click()
+        wait_for(lambda: window.job is None)
+        assert window.lick_result.groups["reward_first_lick"].dff.numbers == [1, 3, 4]
+
+        # Normal and compact sizes keep both panes visible.
+        for width, height in ((1380, 940), (900, 700)):
+            window.resize(width, height)
+            app.processEvents()
+            assert window.lick_panel.isVisible() and qc.isVisible()
+            assert qc.exclude_lick_check.isVisible() and qc.note_edit.isVisible() and qc.play.isVisible()
+    finally:
+        window.close()
+        wait_for(lambda: not window.isVisible())
+        window.deleteLater()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+    # Reopen MainWindow with same settings_path and verify auto-saved QC notes reload automatically.
+    reopened = MainWindow(path, settings_path=settings_path, auto_discover=False)
+    reopened.show()
+    try:
+        reopened.scan()
+        wait_for(lambda: reopened.job is None)
+        reopened.apply()
+        wait_for(lambda: reopened.job is None)
+        assert reopened.lick_result.groups["reward_first_lick"].dff.numbers == [1, 3, 4]
+        assert reopened.reward_result.dff.numbers == [1, 3, 4]
+        reopened.plot_tabs.setCurrentWidget(reopened.lick_workspace)
+        reopened.qc_panel.event_box.setCurrentIndex(1)
+        wait_for(lambda: reopened.job is None)
+        assert reopened.qc_panel.exclude_lick_check.isChecked()
+        assert reopened.qc_panel.exclude_reward_check.isChecked()
+        assert reopened.qc_panel.note_edit.text() == "false trigger"
+
+        # Reset clears exclusion and note and restores all 4 trials.
+        reopened.qc_panel.reset_qc_button.click()
+        assert reopened.lick_result.groups["reward_first_lick"].dff.numbers == [1, 2, 3, 4]
+        assert reopened.reward_result.dff.numbers == [1, 2, 3, 4]
+        assert reopened.qc_panel.note_edit.text() == ""
+    finally:
+        reopened.close()
+        wait_for(lambda: not reopened.isVisible())
+        reopened.deleteLater()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        assert (path.stat().st_size, path.stat().st_mtime_ns) == stamp

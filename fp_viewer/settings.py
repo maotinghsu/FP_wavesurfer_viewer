@@ -2,13 +2,15 @@
 import json
 import os
 from dataclasses import asdict, fields, replace
+from datetime import datetime
 from pathlib import Path
 
 from .infusions import InfusionParameters
 from .infusion_bleach import InfusionBleachComparisonParameters, InfusionBleachParameters
+from .infusion_multi import MultiInfusionParameters
 from .licks import LickParameters
 from .processing import Parameters
-from .rewards import RewardParameters
+from .rewards import LickQCEdit, RewardParameters
 from .tones import ToneParameters
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -109,6 +111,21 @@ def load_infusion_bleach_comparison_settings(path: Path | None = None) -> Infusi
         return InfusionBleachComparisonParameters()
 
 
+def load_infusion_multi_settings(path: Path | None = None) -> MultiInfusionParameters:
+    path = path or PROJECT_ROOT / "settings.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        known = {f.name for f in fields(MultiInfusionParameters)}
+        saved = {k: v for k, v in value.get("infusion_multi", {}).items() if k in known}
+        if saved.get("model") in _LEGACY_INFUSION_MODELS:
+            saved["model"] = "exp2_offset"
+        params = MultiInfusionParameters(**saved)
+        params.validate()
+        return params
+    except (OSError, ValueError, TypeError, AttributeError):
+        return MultiInfusionParameters()
+
+
 def load_tone_settings(path: Path | None = None) -> ToneParameters:
     path = path or PROJECT_ROOT / "settings.json"
     try:
@@ -149,7 +166,8 @@ def save_settings(params: Parameters, root: Path, path: Path | None = None,
                   overview_native: list[int] | None = None, infusion: InfusionParameters | None = None,
                   tone: ToneParameters | None = None,
                   infusion_bleach: InfusionBleachParameters | None = None,
-                  infusion_bleach_comparison: InfusionBleachComparisonParameters | None = None) -> None:
+                  infusion_bleach_comparison: InfusionBleachComparisonParameters | None = None,
+                  infusion_multi: MultiInfusionParameters | None = None) -> None:
     path = path or PROJECT_ROOT / "settings.json"
     temporary = path.with_suffix(".tmp")
     try:
@@ -177,5 +195,83 @@ def save_settings(params: Parameters, root: Path, path: Path | None = None,
         value["infusion_bleach_analysis"] = asdict(infusion_bleach)
     if infusion_bleach_comparison is not None:
         value["infusion_bleach_comparison"] = asdict(infusion_bleach_comparison)
+    if infusion_multi is not None:
+        value["infusion_multi"] = asdict(infusion_multi)
     temporary.write_text(json.dumps(value, indent=2), encoding="utf-8")
     os.replace(temporary, path)
+
+
+def lick_qc_store_path(settings_path: Path | None = None) -> Path:
+    if settings_path is None:
+        return PROJECT_ROOT / "lick_qc_notes.json"
+    settings_path = Path(settings_path)
+    return settings_path.with_name(f"{settings_path.stem}_lick_qc.json")
+
+
+def recording_qc_key(h5_path: Path, sweep_name: str) -> str:
+    return f"{Path(h5_path).resolve().as_posix()}::{sweep_name}"
+
+
+def _read_qc_store(store: Path) -> dict:
+    try:
+        data = json.loads(store.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def load_lick_qc_notes(h5_path: Path, sweep_name: str, settings_path: Path | None = None) -> dict[str, LickQCEdit]:
+    store = lick_qc_store_path(settings_path)
+    data = _read_qc_store(store)
+    recordings = data.get("recordings", {})
+    if not isinstance(recordings, dict):
+        return {}
+    entry = recordings.get(recording_qc_key(h5_path, sweep_name), {})
+    if not isinstance(entry, dict):
+        return {}
+    events = entry.get("events", {})
+    if not isinstance(events, dict):
+        return {}
+    loaded: dict[str, LickQCEdit] = {}
+    for key, raw in events.items():
+        if not isinstance(key, str) or not isinstance(raw, dict):
+            continue
+        edit = LickQCEdit(
+            bool(raw.get("exclude_lick", False)),
+            bool(raw.get("exclude_reward", False)),
+            str(raw.get("note", "")),
+        ).normalized()
+        if not edit.is_empty():
+            loaded[key] = edit
+    return loaded
+
+
+def save_lick_qc_notes(h5_path: Path, sweep_name: str, annotations: dict[str, LickQCEdit],
+                       settings_path: Path | None = None) -> None:
+    store = lick_qc_store_path(settings_path)
+    data = _read_qc_store(store)
+    recordings = data.get("recordings")
+    if not isinstance(recordings, dict):
+        recordings = {}
+    cleaned = {}
+    for key, edit in annotations.items():
+        norm = edit.normalized()
+        if not norm.is_empty():
+            cleaned[key] = asdict(norm)
+    rec_key = recording_qc_key(h5_path, sweep_name)
+    if cleaned:
+        recordings[rec_key] = {
+            "h5": str(Path(h5_path).resolve()),
+            "sweep": sweep_name,
+            "updated_at": datetime.now().astimezone().isoformat(),
+            "events": cleaned,
+        }
+    else:
+        recordings.pop(rec_key, None)
+    data = {"version": 1, "recordings": recordings}
+    store.parent.mkdir(parents=True, exist_ok=True)
+    temporary = store.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(temporary, store)

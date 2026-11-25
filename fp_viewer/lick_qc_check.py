@@ -27,7 +27,7 @@ def main():
     args = parser.parse_args()
     root = PROJECT_ROOT.parent / "Data" / "Wavesurfer" / "MTH171"
     paths = args.recordings or [root / f"MTH171_{suffix}.h5" for suffix in ("3_0001", "3_0002", "4_0001")]
-    output = PROJECT_ROOT / "logs" / "qa" / "event_bleaching_20261110" / "lick_qc"
+    output = PROJECT_ROOT / "logs" / "qa" / "lick_qc_integrated_20261125"
     output.mkdir(parents=True, exist_ok=True)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     app.setQuitOnLastWindowClosed(False)
@@ -80,7 +80,7 @@ def main():
                 box.setChecked(True)
             window.fit_traces()
             qc = window.qc_panel
-            window.plot_tabs.setCurrentWidget(qc)
+            window.plot_tabs.setCurrentWidget(window.lick_workspace)
             if not window.reward_result.trials:
                 assert "Reward times unavailable" in window.lick_result.groups["voluntary_bout"].message
                 source = window.reward_panel.source
@@ -120,6 +120,25 @@ def main():
                         time.sleep(.01)
                     assert window.width() == size[0] and window.height() == size[1]
                     window.grab().save(str(output / f"{path.stem}_group{group}_{label}.png"))
+            if qc.events and window.reward_result.trials:
+                qc.group.setCurrentIndex(0)
+                wait_for(lambda: window.job is None)
+                qc.event_box.setCurrentIndex(0)
+                wait_for(lambda: window.job is None)
+                before_n = len(window.lick_result.groups["reward_first_lick"].dff.numbers)
+                qc.exclude_lick_check.setChecked(True)
+                qc.note_edit.setText("QA sample exclusion")
+                qc.note_edit.editingFinished.emit()
+                after_n = len(window.lick_result.groups["reward_first_lick"].dff.numbers)
+                assert after_n == max(0, before_n - 1)
+                for size, label in (((1380, 940), "normal"), ((900, 700), "compact")):
+                    window.resize(*size)
+                    for _ in range(10):
+                        app.processEvents()
+                        time.sleep(.01)
+                    window.grab().save(str(output / f"{path.stem}_qc_excl_{label}.png"))
+                qc.reset_qc_button.click()
+                assert len(window.lick_result.groups["reward_first_lick"].dff.numbers) == before_n
             if qc.events:
                 qc.before.setValue(.2)
                 qc.after.setValue(.2)

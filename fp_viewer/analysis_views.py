@@ -142,15 +142,22 @@ class RewardPanel(W.QWidget):
         total, included = len(result.trials), len(display.numbers)
         detected = sum(t["lick_status"] == "detected" for t in result.trials)
         no_lick = sum(t["lick_status"].startswith("no_lick") for t in result.trials)
-        missing = total - detected - no_lick
+        qc_excl_lick = sum(t["lick_status"] == "qc_excluded" for t in result.trials)
+        missing = total - detected - no_lick - qc_excl_lick
         signal_label = "FP z-score" if result.z is not None else "ΔF/F₀ (%)"
         self.fp_plot.setLabel("left", signal_label)
         self.fp_plot.setTitle(f"{result.params.fp_color.capitalize()} {signal_label} ± SEM · {included}/{total} trials")
-        self.lick_plot.setTitle(f"First lick ≥ {result.params.lick_threshold_v:g} V · {detected} detected, {no_lick} no lick, {missing} unavailable")
+        lick_parts = [f"{detected} detected", f"{no_lick} no lick"]
+        if qc_excl_lick:
+            lick_parts.append(f"{qc_excl_lick} QC excluded")
+        lick_parts.append(f"{missing} unavailable")
+        self.lick_plot.setTitle(f"First lick ≥ {result.params.lick_threshold_v:g} V · " + ", ".join(lick_parts))
         self.fp_plot.setXRange(-result.params.pre_s, result.params.post_s, padding=0)
         self.fp_plot.enableAutoRange(axis="y", enable=True)
         self.lick_plot.setYRange(0, max(1, int(np.max(result.lick_counts, initial=0))) * 1.15, padding=0)
-        self.summary.setText(f"{result.source_label}. {total - included} FP trials excluded. " + result.message)
+        qc_excl_fp = sum(bool(t.get("qc_excluded")) and t.get("auto_fp_status") == "included" for t in result.trials)
+        qc_note = f" ({qc_excl_fp} by QC)." if qc_excl_fp else "."
+        self.summary.setText(f"{result.source_label}. {total - included} FP trials excluded{qc_note} " + result.message)
         self.summary.setToolTip(exclusion_summary(result.trials, result.z is not None))
 
 
@@ -161,27 +168,39 @@ class LickPanel(W.QWidget):
     def __init__(self, params: LickParameters, parent=None):
         super().__init__(parent)
         layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
         self.controls = W.QWidget()
+        self.controls.setStyleSheet("QPushButton {padding:3px 6px;}")
         form = W.QGridLayout(self.controls)
         form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(4)
+        form.setVerticalSpacing(3)
         self.pre = number(params.pre_s, .01, 3600, " s")
         self.post = number(params.post_s, .01, 3600, " s")
         self.quiet = number(params.quiet_s, .01, 3600, " s")
-        for column, (label, control) in enumerate((("Before lick", self.pre), ("After lick", self.post),
-                                                  ("Quiet before bout", self.quiet))):
-            form.addWidget(W.QLabel(label), 0, column * 2)
-            form.addWidget(control, 0, column * 2 + 1)
+        for control in (self.pre, self.post, self.quiet):
+            control.setMinimumWidth(62)
             control.valueChanged.connect(lambda *_: self.changed.emit())
-        self.apply_button = W.QPushButton("Update lick analysis")
+        form.addWidget(W.QLabel("Pre"), 0, 0)
+        form.addWidget(self.pre, 0, 1)
+        form.addWidget(W.QLabel("Post"), 0, 2)
+        form.addWidget(self.post, 0, 3)
+        form.addWidget(W.QLabel("Quiet"), 1, 0)
+        form.addWidget(self.quiet, 1, 1)
+        self.apply_button = W.QPushButton("Update lick")
+        self.apply_button.setToolTip("Recalculate lick-aligned FP averages")
         self.apply_button.clicked.connect(self.requested.emit)
-        form.addWidget(self.apply_button, 1, 0, 1, 6)
+        form.addWidget(self.apply_button, 1, 2, 1, 2)
+        for col in (1, 3):
+            form.setColumnStretch(col, 1)
         layout.addWidget(self.controls)
         self.summary = W.QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         self.graphics = pg.GraphicsLayoutWidget()
         self.graphics.setBackground("w")
-        self.graphics.setMinimumHeight(200)
+        self.graphics.setMinimumHeight(180)
         layout.addWidget(self.graphics, 1)
         self.plots, self.curves, self.bands = {}, {}, {}
         for row, (key, _, color) in enumerate(LICK_GROUPS):
@@ -189,6 +208,7 @@ class LickPanel(W.QWidget):
             plot.showGrid(x=True, y=True, alpha=.18)
             plot.getAxis("bottom").enableAutoSIPrefix(False)
             plot.getAxis("left").enableAutoSIPrefix(False)
+            plot.getAxis("left").setWidth(52)
             plot.addItem(pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen("#a64a40", style=QtCore.Qt.PenStyle.DashLine)))
             plot.setLabel("left", "ΔF/F₀ (%)")
             mean = plot.plot(pen=pg.mkPen(color, width=2))
@@ -236,10 +256,19 @@ class LickPanel(W.QWidget):
         self.plots["reward_first_lick"].setXRange(-result.params.pre_s, result.params.post_s, padding=0)
         p = result.reward_params
         masked = sum(row["fp_status"] == "reward_window_overlap" for row in result.groups["voluntary_bout"].events)
-        self.summary.setText(" ".join([
+        qc_excl = sum(
+            bool(row.get("qc_excluded")) and row.get("auto_fp_status") == "included"
+            for group in result.groups.values()
+            for row in group.events
+        )
+        parts = [
             f"{p.fp_color.capitalize()} {signal} ± SEM · Piezo ≥ {p.lick_threshold_v:g} V. "
-            f"{masked} bouts excluded by reward windows.", *messages,
-        ]))
+            f"{masked} bouts excluded by reward windows."
+        ]
+        if qc_excl:
+            parts.append(f"{qc_excl} excluded by QC.")
+        parts.extend(messages)
+        self.summary.setText(" ".join(parts))
         self.summary.setToolTip("\n".join(exclusion_summary(group.events, group.z is not None)
                                          for group in result.groups.values()))
 

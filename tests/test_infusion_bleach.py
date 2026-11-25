@@ -218,8 +218,8 @@ def test_infusion_bleach_tab_gui_export_and_seek(app, example, tmp_path, monkeyp
     window = MainWindow(h5, settings_path=settings_path, auto_discover=False)
     try:
         window.show()
-        assert window.plot_tabs.tabText(7) == "Infusion bleaching"
-        assert window.plot_tabs.indexOf(window.bleach_panel) == 7
+        assert window.plot_tabs.tabText(5) == "Infusion bleaching"
+        assert window.plot_tabs.indexOf(window.bleach_panel) == 5
 
         window.scan()
         wait_for(lambda: window.job is None)
@@ -561,7 +561,10 @@ def test_bleach_comparison_independent_fits_alignment_difference_and_cache(tmp_p
     assert migrated_comp.model == "exp2_offset" and migrated_comp.smooth_s == 15.0 and migrated_comp.show_difference is True
 
 
-def test_infusion_comparison_bleach_subtab_gui_and_export(app, example, tmp_path, monkeypatch):
+def test_infusion_comparison_bleach_export_and_isolated_multi_mode(app, example, tmp_path, monkeypatch):
+    from fp_viewer.export import export_result
+    from fp_viewer.infusions import ShamSweepCache
+
     drug_h5, _, signals, fs = example
     sham_h5 = tmp_path / "sham_gui.h5"
     copyfile(drug_h5, sham_h5)
@@ -575,128 +578,39 @@ def test_infusion_comparison_bleach_subtab_gui_and_export(app, example, tmp_path
         ).astype(np.int16)
 
     before_stamps = [(p.stat().st_size, p.stat().st_mtime_ns) for p in (drug_h5, sham_h5)]
-    monkeypatch.setattr("fp_viewer.gui.PROJECT_ROOT", tmp_path)
-    settings_path = tmp_path / "settings.json"
-    window = MainWindow(drug_h5, settings_path=settings_path, auto_discover=False)
+    drug_rec, sham_rec = inspect_h5(drug_h5), inspect_h5(sham_h5)
+    proc = Parameters()
+    preview = Pipeline().run(drug_rec, drug_rec.sweeps[0].name, None, proc)
+    res = compare_infusion_bleach(
+        preview,
+        InfusionBleachComparisonParameters(model="exp2_offset", show_difference=True),
+        (sham_rec, sham_rec.sweeps[0]),
+        sham_cache=ShamSweepCache(),
+    )
+    assert set(res.conditions) == {"drug", "sham"}
+    assert res.conditions["drug"].first_infusion_s == pytest.approx(4.0)
+    assert res.conditions["sham"].first_infusion_s == pytest.approx(2.5)
+    assert res.time_axis_effective == "infusion"
+    export_dir = export_result(
+        tmp_path / "exports", preview.raw, preview.session, preview.processed,
+        proc, preview.alignment, infusion_bleach_comparison=res,
+    )
+    for fname in (
+        "infusion_bleach_comparison_drug.csv",
+        "infusion_bleach_comparison_sham.csv",
+        "infusion_bleach_comparison_difference.csv",
+        "infusion_bleach_comparison_summary.png",
+    ):
+        assert (export_dir / fname).is_file(), fname
+
+    # MainWindow isolates infusion comparison into InfusionMultiPanel and keeps single-sweep Infusion bleaching tab.
+    window = MainWindow(drug_h5, settings_path=tmp_path / "settings.json", auto_discover=False)
     try:
         window.show()
-        assert window.plot_tabs.tabText(6) == "Infusion comparison"
-        assert window.plot_tabs.tabText(7) == "Infusion bleaching"
-        assert window.plot_tabs.indexOf(window.bleach_panel) == 7
-
-        inf_panel = window.infusion_panel
-        assert inf_panel.sub_tabs.tabText(0) == "Epoch comparison"
-        assert inf_panel.sub_tabs.tabText(1) == "Bleaching comparison"
-        comp_panel = inf_panel.bleach_comparison
-        assert [inf_panel.baseline_mode.itemData(i)
-                for i in range(inf_panel.baseline_mode.count())] == ["exp2_offset", "linear", "mean"]
-        assert inf_panel.baseline_mode.currentData() == "exp2_offset"
-        assert [comp_panel.model.itemData(i)
-                for i in range(comp_panel.model.count())] == ["exp2_offset", "linear", "mean"]
-        assert comp_panel.model.currentData() == "exp2_offset"
-
-        window.scan()
-        wait_for(lambda: window.job is None)
-        window.apply()
-        wait_for(lambda: window.job is None)
-        assert window.preview is not None
-
-        window.plot_tabs.setCurrentWidget(inf_panel)
-        monkeypatch.setattr(
-            QtWidgets.QFileDialog,
-            "getOpenFileName",
-            lambda *a, **k: (str(sham_h5), "WaveSurfer (*.h5)"),
-        )
-        inf_panel.browse.click()
-        wait_for(lambda: window.job is None)
-        assert inf_panel.sham is not None and inf_panel.sham.path == sham_h5
-
-        # Run Epoch comparison first with shared sham.
-        inf_panel.pre.setValue(1.0)
-        inf_panel.post.setValue(1.0)
-        inf_panel.apply_button.click()
-        wait_for(lambda: window.job is None)
-        assert inf_panel.result is not None and set(inf_panel.result.conditions) == {"drug", "sham"}
-
-        # Switch to Bleaching comparison and fit Drug + Sham.
-        inf_panel.sub_tabs.setCurrentWidget(comp_panel)
-        assert comp_panel.isVisible()
-        comp_panel.apply_button.click()
-        wait_for(lambda: window.job is None)
-        res = comp_panel.result
-        assert res is not None
-        assert set(res.conditions) == {"drug", "sham"}
-        assert res.conditions["drug"].first_infusion_s == pytest.approx(4.0)
-        assert res.conditions["sham"].first_infusion_s == pytest.approx(2.5)
-        assert res.time_axis_effective == "infusion"
-        assert len(comp_panel.drug_raw_curve.xData) > 0
-        assert len(comp_panel.sham_raw_curve.xData) > 0
-        assert len(comp_panel.diff_raw_curve.xData or []) == 0
-
-        # Non-refitting toggles: Show Drug - Sham and Inspect fit (Drug / Sham / Both).
-        comp_panel.show_difference.setChecked(True)
-        assert comp_panel.result is res
-        assert comp_panel.result.params.show_difference is True
-        assert len(comp_panel.diff_raw_curve.xData) > 0
-
-        comp_panel.inspect_box.setCurrentIndex(comp_panel.inspect_box.findData("sham"))
-        assert comp_panel.result is res
-        assert len(comp_panel.sham_env_curve.xData) > 0
-        assert len(comp_panel.drug_env_curve.xData or []) == 0
-
-        comp_panel.inspect_box.setCurrentIndex(comp_panel.inspect_box.findData("both"))
-        assert comp_panel.result is res
-        assert len(comp_panel.drug_env_curve.xData) > 0
-        assert len(comp_panel.sham_env_curve.xData) > 0
-
-        # Cursor & click-to-seek track Drug infusion origin (4.0 s).
-        window.seek(5.25)
-        assert comp_panel.cursors[0].value() == pytest.approx(1.25)
-        comp_panel.seek_requested.emit(2.75)
-        assert window.current_time == pytest.approx(2.75)
-        assert comp_panel.cursors[0].value() == pytest.approx(-1.25)
-
-        assert load_infusion_bleach_comparison_settings(settings_path) == comp_panel.parameters()
-
-        # Export writes all comparison CSVs, PNG, and metadata.json section.
-        window.export()
-        wait_for(lambda: window.job is None)
-        export_dir, = (tmp_path / "exports").iterdir()
-        for fname in (
-            "infusion_bleach_comparison_drug.csv",
-            "infusion_bleach_comparison_sham.csv",
-            "infusion_bleach_comparison_difference.csv",
-        ):
-            assert (export_dir / fname).is_file(), fname
-        drug_csv = np.genfromtxt(export_dir / "infusion_bleach_comparison_drug.csv", delimiter=",", names=True)
-        assert len(drug_csv) == len(res.conditions["drug"].time_s)
-        diff_csv = np.genfromtxt(export_dir / "infusion_bleach_comparison_difference.csv", delimiter=",", names=True)
-        assert diff_csv.dtype.names == (
-            "comparison_time_s", "drug_dff_percent", "sham_dff_percent", "dff_diff_percent",
-            "drug_z_score", "sham_z_score", "z_diff", "smoothed_dff_diff_percent", "smoothed_z_diff", "filter_edge",
-        )
-        assert len(diff_csv) == len(res.difference.time_s)
-        assert (export_dir / "infusion_bleach_comparison_summary.png").stat().st_size > 1000
-        meta = json.loads((export_dir / "metadata.json").read_text(encoding="utf-8"))
-        comp_meta = meta["infusion_bleach_comparison"]
-        assert comp_meta["parameters"]["model"] == "exp2_offset"
-        assert comp_meta["parameters"]["show_difference"] is True
-        assert comp_meta["conditions"]["sham"]["source_h5"] == str(sham_h5)
-
-        # Verify Linear and Mean models run inside Bleaching comparison too.
-        for model in ("linear", "mean"):
-            comp_panel.model.setCurrentIndex(comp_panel.model.findData(model))
-            assert comp_panel.result is None
-            comp_panel.apply_button.click()
-            wait_for(lambda: window.job is None)
-            assert comp_panel.result is not None and comp_panel.result.params.model == model
-
-        # Changing a bleaching input clears Bleaching comparison only; clearing sham clears both sub-tabs.
-        comp_panel.smooth.setValue(0.4)
-        assert comp_panel.result is None and inf_panel.result is not None
-        inf_panel.clear_sham.click()
-        assert inf_panel.result is None and inf_panel.events.count() == 0
-        assert comp_panel.result is None
+        assert not hasattr(window, "infusion_panel")
+        assert window.plot_tabs.count() == 6
+        assert window.plot_tabs.tabText(5) == "Infusion bleaching"
+        assert window.mode_stack.indexOf(window.infusion_multi_panel) == 1
         assert [(p.stat().st_size, p.stat().st_mtime_ns) for p in (drug_h5, sham_h5)] == before_stamps
     finally:
         window.close()

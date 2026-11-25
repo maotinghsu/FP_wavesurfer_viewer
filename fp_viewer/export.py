@@ -216,8 +216,13 @@ def export_rewards(folder: Path, result: RewardAnalysis, cancel=None):
                np.column_stack((result.bin_edges_s[:-1], result.bin_edges_s[1:], result.lick_counts)),
                delimiter=",", header="bin_start_s,bin_end_s,trial_count", comments="", fmt="%.10g")
     with (folder / "reward_trials.csv").open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["trial", "onset_s", "fp_status", *FIT_FIELDS, *Z_FIELDS,
-                                                    "first_lick_latency_s", "lick_status"])
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=["trial", "onset_s", "fp_status", *FIT_FIELDS, *Z_FIELDS,
+                        "first_lick_latency_s", "lick_status",
+                        "auto_fp_status", "auto_lick_status", "qc_excluded", "qc_note"],
+            extrasaction="ignore",
+        )
         writer.writeheader()
         writer.writerows(result.trials)
     checkpoint(cancel)
@@ -234,8 +239,13 @@ def export_rewards(folder: Path, result: RewardAnalysis, cancel=None):
     edges = result.bin_edges_s
     lick.bar(edges[:-1], result.lick_counts, width=np.diff(edges), align="edge", color="#547b9e", edgecolor="white")
     no_lick = sum(t["lick_status"].startswith("no_lick") for t in result.trials)
+    qc_excl = sum(t["lick_status"] == "qc_excluded" for t in result.trials)
     hits = int(np.sum(result.lick_counts))
-    lick.set_title(f"First lick ≥ {result.params.lick_threshold_v:g} V · {hits} detected, {no_lick} no lick, {total-hits-no_lick} unavailable")
+    lick_parts = [f"{hits} detected", f"{no_lick} no lick"]
+    if qc_excl:
+        lick_parts.append(f"{qc_excl} QC excluded")
+    lick_parts.append(f"{total - hits - no_lick - qc_excl} unavailable")
+    lick.set_title(f"First lick ≥ {result.params.lick_threshold_v:g} V · " + ", ".join(lick_parts))
     lick.set_ylabel("Trial count")
     lick.set_xlabel("Time from reward (s)")
     lick.set_ylim(0, max(1, int(np.max(result.lick_counts, initial=0))) * 1.15)
@@ -262,7 +272,10 @@ def export_licks(folder: Path, result: LickAnalysis, cancel=None):
             export_event_metric(folder, key, result.time_s, group.z, "z", "event", cancel)
         plot_average(axis, result.time_s, group.display, color)
         if not n:
-            axis.text(.5, .5, group.message or "No eligible FP events", ha="center", va="center",
+            empty_msg = (group.message or
+                         ("All eligible events excluded by QC" if any(e.get("qc_excluded") for e in group.events)
+                          else "No eligible FP events"))
+            axis.text(.5, .5, empty_msg, ha="center", va="center",
                       wrap=True, transform=axis.transAxes)
         axis.set_title(f"{label} · {n}/{group.detected} events included")
         axis.set_ylabel("FP z-score" if group.z is not None else "ΔF/F₀ (%)")
@@ -274,8 +287,13 @@ def export_licks(folder: Path, result: LickAnalysis, cancel=None):
     metric = "FP z-score" if p.signal == "z" else "ΔF/F₀ (%)"
     figure.suptitle(f"Lick-aligned mean {p.fp_color} {metric} ± SEM · piezo ≥ {p.lick_threshold_v:g} V")
     with (folder / "lick_events.csv").open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["group", "event", "onset_s", "reward_trial", "reward_onset_s",
-                                                    "first_lick_latency_s", "fp_status", *FIT_FIELDS, *Z_FIELDS])
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=["group", "event", "onset_s", "reward_trial", "reward_onset_s",
+                        "first_lick_latency_s", "fp_status", *FIT_FIELDS, *Z_FIELDS,
+                        "auto_fp_status", "qc_excluded", "qc_note"],
+            extrasaction="ignore",
+        )
         writer.writeheader()
         for key, group in result.groups.items():
             for index, event in enumerate(group.events):

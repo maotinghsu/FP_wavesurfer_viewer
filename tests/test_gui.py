@@ -162,7 +162,7 @@ def test_reward_tab_and_selectable_channels(app, example, tmp_path):
         assert panel.isVisible()
         assert not panel.band.path().isEmpty()
         lick_panel = window.lick_panel
-        window.plot_tabs.setCurrentWidget(lick_panel)
+        window.plot_tabs.setCurrentWidget(window.lick_workspace)
         assert lick_panel.isVisible() and window.lick_result is not None
         reward = window.reward_result
         lick_panel.pre.setValue(.01)

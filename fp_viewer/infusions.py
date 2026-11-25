@@ -202,7 +202,7 @@ def fit_infusion_epoch(processed: Processed, relative: np.ndarray, onset: float,
 
 
 def load_infusion_sweep(recording: Recording, sweep: Sweep, processing: Parameters, fp_color: str,
-                        cancel=None, progress=lambda _: None) -> InfusionSweep:
+                        cancel=None, progress=lambda _: None, progress_label: str = "sham") -> InfusionSweep:
     """Read and demodulate the selected FP and syringe channels for a single infusion sweep."""
     if fp_color not in ("red", "green"):
         raise ValueError("Unknown infusion FP color.")
@@ -217,7 +217,7 @@ def load_infusion_sweep(recording: Recording, sweep: Sweep, processing: Paramete
         green_enabled=False,
     )
     sweep_params.validate(recording.fs)
-    progress("Reading sham FP and syringe channels…")
+    progress(f"Reading {progress_label} FP and syringe channels…")
     values, intervals, warnings = read_infusion_channels(
         recording, sweep, position, syringe, processing.pulse_threshold_v, cancel
     )

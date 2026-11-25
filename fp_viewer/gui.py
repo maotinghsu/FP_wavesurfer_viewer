@@ -13,21 +13,29 @@ import pyqtgraph as pg
 
 from .data import Discovery, discover, inspect_h5, inspect_session, pairing_candidates, piezo_samples
 from .export import export_result
-from .infusions import ShamSweepCache, compare_infusions
-from .infusion_bleach import analyze_infusion_bleach, compare_infusion_bleach
+from .infusion_bleach import analyze_infusion_bleach
+from .infusion_multi import (
+    MultiSweepCache,
+    compute_multi_infusions,
+    load_dataset as load_multi_dataset_file,
+    save_dataset as save_multi_dataset_file,
+    suggest_mouse_and_drug,
+)
+from .infusion_multi_export import export_infusion_multi
+from .infusion_multi_view import InfusionMultiPanel, ScanFolderDialog
 from .pipeline import Pipeline, Preview
 from .plot_export import install_plot_export_fixes
 from .processing import Cancelled, Parameters, checkpoint
-from .settings import (PROJECT_ROOT, load_infusion_bleach_comparison_settings, load_infusion_bleach_settings,
-                       load_infusion_settings, load_lick_settings, load_overview_settings,
-                       load_overview_native_settings, load_settings, load_tone_settings,
-                       load_view_settings, save_settings)
+from .settings import (PROJECT_ROOT, load_infusion_bleach_settings,
+                       load_infusion_multi_settings, load_lick_qc_notes, load_lick_settings,
+                       load_overview_settings, load_overview_native_settings, load_settings,
+                       load_tone_settings, load_view_settings, save_lick_qc_notes, save_settings)
 from .sync import manual_alignment
 from .video import VideoDecoder
-from .analysis_views import ChannelPanel, InfusionBleachPanel, InfusionPanel, LickPanel, RewardPanel, TonePanel
-from .licks import analyze_licks
-from .lick_qc import LickQCPanel, event_trace
-from .rewards import analyze_rewards
+from .analysis_views import ChannelPanel, InfusionBleachPanel, LickPanel, RewardPanel, TonePanel
+from .licks import analyze_licks, apply_lick_qc
+from .lick_qc import LickQCPanel, LickWorkspacePanel, event_trace
+from .rewards import LickQCEdit, analyze_rewards, apply_reward_qc
 from .tones import TONE_GROUPS, analyze_tones
 
 
@@ -96,8 +104,10 @@ def spin(value, minimum, maximum, decimals=2, suffix=""):
 
 class MainWindow(W.QMainWindow):
     def __init__(self, data_root: Path | None = None, settings_path: Path | None = None,
-                 auto_discover: bool = True):
+                 auto_discover: bool = True, initial_mode: str = "preview"):
         super().__init__()
+        if initial_mode not in ("preview", "infusion"):
+            raise ValueError(f"Unknown viewer mode: {initial_mode}")
         self.setWindowTitle("FP Viewer · recording preview")
         self.resize(1380, 940)
         self.setMinimumSize(850, 650)
@@ -111,10 +121,17 @@ class MainWindow(W.QMainWindow):
         self.preview: Preview | None = None
         self.reward_result = None
         self.lick_result = None
-        self._infusion_revision = 0
-        self._infusion_bleach_comp_revision = 0
+        self._base_reward_result = None
+        self._base_lick_result = None
+        self._lick_qc_annotations: dict[str, LickQCEdit] = {}
+        self._qc_save_dirty = False
+        self._qc_save_timer = QtCore.QTimer(self)
+        self._qc_save_timer.setSingleShot(True)
+        self._qc_save_timer.setInterval(400)
+        self._qc_save_timer.timeout.connect(self._flush_lick_qc_notes)
+        self._infusion_multi_revision = 0
         self._bleach_revision = 0
-        self.sham_cache = ShamSweepCache()
+        self.multi_sweep_cache = MultiSweepCache()
         self._tone_revision = 0
         self._tone_pending = False
         self._analysis_revision = 0
@@ -133,6 +150,7 @@ class MainWindow(W.QMainWindow):
         self._closing = False
         self._updating = False
         self._build(params)
+        self.set_mode(initial_mode)
         self.timer = QtCore.QTimer(self)
         self.timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
         self.timer.setInterval(34)  # At most 30 display updates per second.
@@ -143,7 +161,13 @@ class MainWindow(W.QMainWindow):
             QtCore.QTimer.singleShot(0, self.scan)
 
     def _build(self, params):
-        self.setStyleSheet("QMainWindow {background:#f2f5f8;} QGroupBox {font-weight:600;} QPushButton {padding:5px 9px;} QToolTip {color:#172b3a; background:#ffffff;}")
+        self.setStyleSheet(
+            "QMainWindow {background:#f2f5f8;} QGroupBox {font-weight:600;} "
+            "QPushButton {padding:5px 9px;} QToolTip {color:#172b3a; background:#ffffff;} "
+            "QPushButton#modeBtn {padding:6px 12px; border:1px solid #c3d1dc; border-radius:5px; "
+            "background:#ffffff; color:#2b4658; font-weight:600;} "
+            "QPushButton#modeBtn:checked {background:#147d80; color:#ffffff; border-color:#147d80;}"
+        )
         central = W.QWidget()
         self.setCentralWidget(central)
         outer = W.QVBoxLayout(central)
@@ -154,9 +178,27 @@ class MainWindow(W.QMainWindow):
         self.subtitle = W.QLabel("Offline recording preview · WaveSurfer + TwoCamera")
         self.subtitle.setStyleSheet("color:#526778;")
         header.addWidget(self.subtitle, 1)
+
+        self.preview_mode_button = W.QPushButton("Recording Preview")
+        self.preview_mode_button.setObjectName("modeBtn")
+        self.preview_mode_button.setCheckable(True)
+        self.infusion_mode_button = W.QPushButton("Infusion Multi-Comparison")
+        self.infusion_mode_button.setObjectName("modeBtn")
+        self.infusion_mode_button.setCheckable(True)
+        mode_group = W.QButtonGroup(self)
+        mode_group.setExclusive(True)
+        mode_group.addButton(self.preview_mode_button)
+        mode_group.addButton(self.infusion_mode_button)
+        self.preview_mode_button.clicked.connect(lambda: self.set_mode("preview"))
+        self.infusion_mode_button.clicked.connect(lambda: self.set_mode("infusion"))
+        header.addWidget(self.preview_mode_button)
+        header.addWidget(self.infusion_mode_button)
         outer.addLayout(header)
+
+        self.mode_stack = W.QStackedWidget()
+        outer.addWidget(self.mode_stack, 1)
         splitter = W.QSplitter(QtCore.Qt.Orientation.Horizontal)
-        outer.addWidget(splitter, 1)
+        self.mode_stack.addWidget(splitter)
         sidebar = W.QWidget()
         sidebar.setMinimumWidth(290)
         side = W.QVBoxLayout(sidebar)
@@ -362,26 +404,15 @@ class MainWindow(W.QMainWindow):
         self.lick_panel = LickPanel(load_lick_settings(self.settings_path))
         self.lick_panel.requested.connect(self.compute_rewards)
         self.lick_panel.changed.connect(self._lick_changed)
-        self.plot_tabs.addTab(self.lick_panel, "Lick-aligned FP")
         self.qc_panel = LickQCPanel()
         self.qc_panel.requested.connect(self._request_qc)
         self.qc_panel.seek_requested.connect(self.seek)
         self.qc_panel.play_requested.connect(self._play_qc)
+        self.qc_panel.qc_changed.connect(self._qc_annotation_changed)
+        self.qc_panel.qc_flush_requested.connect(self._flush_lick_qc_notes)
+        self.lick_workspace = LickWorkspacePanel(self.lick_panel, self.qc_panel)
         self.plot_tabs.currentChanged.connect(self._tab_changed)
-        self.plot_tabs.addTab(self.qc_panel, "Lick QC")
-        self.infusion_panel = InfusionPanel(
-            load_infusion_settings(self.settings_path),
-            load_infusion_bleach_comparison_settings(self.settings_path),
-        )
-        self.infusion_panel.requested.connect(self.compute_infusions)
-        self.infusion_panel.browse_requested.connect(self.browse_sham)
-        self.infusion_panel.changed.connect(self._infusion_changed)
-        self.infusion_panel.sham_changed.connect(self._sham_changed)
-        self.infusion_panel.bleach_requested.connect(self.compute_infusion_bleach_comparison)
-        self.infusion_panel.bleach_changed.connect(self._infusion_bleach_comp_changed)
-        self.infusion_panel.bleach_display_changed.connect(self._save_preferences)
-        self.infusion_panel.seek_requested.connect(self.seek)
-        self.plot_tabs.addTab(self.infusion_panel, "Infusion comparison")
+        self.plot_tabs.addTab(self.lick_workspace, "Lick-aligned FP && QC")
         self.bleach_panel = InfusionBleachPanel(load_infusion_bleach_settings(self.settings_path))
         self.bleach_panel.requested.connect(self.compute_infusion_bleach)
         self.bleach_panel.changed.connect(self._bleach_changed)
@@ -463,6 +494,17 @@ class MainWindow(W.QMainWindow):
         splitter.addWidget(main)
         splitter.setSizes([330, 1040])
         splitter.setStretchFactor(1, 1)
+
+        self.infusion_multi_panel = InfusionMultiPanel(params, load_infusion_multi_settings(self.settings_path))
+        self.infusion_multi_panel.run_requested.connect(self.compute_infusion_multi)
+        self.infusion_multi_panel.export_requested.connect(self.export_infusion_multi)
+        self.infusion_multi_panel.add_files_requested.connect(self.add_multi_files)
+        self.infusion_multi_panel.scan_folder_requested.connect(self.scan_multi_folder)
+        self.infusion_multi_panel.load_dataset_requested.connect(self.load_multi_dataset)
+        self.infusion_multi_panel.save_dataset_requested.connect(self.save_multi_dataset)
+        self.infusion_multi_panel.settings_changed.connect(self._infusion_multi_changed)
+        self.mode_stack.addWidget(self.infusion_multi_panel)
+
         self.status_label = W.QLabel("Ready")
         self.statusBar().addWidget(self.status_label, 1)
         self.progress_bar = W.QProgressBar()
@@ -479,7 +521,28 @@ class MainWindow(W.QMainWindow):
                           green_carrier_hz=self.green_carrier.value(), green_enabled=self.green_enabled.isChecked(),
                           **{key: control.value() for key, control in self.extra_channels.items()})
 
+    def set_mode(self, mode: str):
+        if mode not in ("preview", "infusion"):
+            raise ValueError(f"Unknown viewer mode: {mode}")
+        if self.job is not None:
+            return
+        if mode == "infusion":
+            self.pause()
+        self.mode_stack.setCurrentIndex(0 if mode == "preview" else 1)
+        with QtCore.QSignalBlocker(self.preview_mode_button), QtCore.QSignalBlocker(self.infusion_mode_button):
+            self.preview_mode_button.setChecked(mode == "preview")
+            self.infusion_mode_button.setChecked(mode == "infusion")
+        if mode == "infusion":
+            self.setWindowTitle("FP Viewer · infusion multi-comparison")
+            self.subtitle.setText("FP-only multi-drug & multi-mouse comparison · aligned to infusion onset")
+        else:
+            self.setWindowTitle("FP Viewer · recording preview")
+            self.subtitle.setText("Offline recording preview · WaveSurfer + TwoCamera")
+
     def _set_busy(self, busy):
+        self.preview_mode_button.setEnabled(not busy)
+        self.infusion_mode_button.setEnabled(not busy)
+        self.infusion_multi_panel.set_busy(busy)
         self.sidebar.setEnabled(not busy)
         self.progress_bar.setVisible(busy)
         self.cancel_button.setEnabled(busy)
@@ -492,7 +555,6 @@ class MainWindow(W.QMainWindow):
         self.apply_button.setEnabled(self.recording_box.currentData() is not None and not busy)
         self.reward_panel.controls.setEnabled(available and not busy and not self.dirty)
         self.lick_panel.controls.setEnabled(available and not busy and not self.dirty)
-        self.infusion_panel.set_controls_enabled(available and not busy and not self.dirty)
         self.bleach_panel.controls.setEnabled(available and not busy and not self.dirty)
         self.tone_panel.controls.setEnabled(available and not busy and not self.dirty)
         self.channel_panel.selector.setEnabled(available and not busy)
@@ -596,9 +658,13 @@ class MainWindow(W.QMainWindow):
 
     def _clear_preview(self):
         self.pause()
+        self._flush_lick_qc_notes()
         self._stop_decoder()
         self.preview = None
         self.reward_result = None
+        self._base_reward_result = None
+        self._lick_qc_annotations = {}
+        self._qc_save_dirty = False
         self._reward_pending = False
         source = self.reward_panel.source
         if source.currentData() == "none":
@@ -606,8 +672,6 @@ class MainWindow(W.QMainWindow):
                 source.setCurrentIndex(source.findData(self._reward_source_preference))
         self.reward_panel.clear()
         self._clear_licks()
-        self._clear_infusions()
-        self._clear_infusion_bleach_comparison()
         self._clear_infusion_bleach()
         self._clear_tones()
         self.channel_panel.set_recording()
@@ -653,9 +717,6 @@ class MainWindow(W.QMainWindow):
             self.pause()
             self.dirty = True
             self._reward_changed()
-            self._clear_infusions("Apply FP parameters before updating the infusion comparison.")
-            self._clear_infusion_bleach_comparison("Apply FP parameters before fitting the bleaching comparison.")
-            self.infusion_panel.set_controls_enabled(False)
             self._clear_infusion_bleach("Apply FP parameters before fitting the bleaching curve.")
             self.bleach_panel.controls.setEnabled(False)
             self._clear_tones("Apply FP parameters before updating tone analysis.")
@@ -689,8 +750,10 @@ class MainWindow(W.QMainWindow):
     def _loaded(self, preview: Preview):
         self.preview = preview
         self.dirty = False
-        self._clear_infusions("Update the infusion comparison for this sweep.")
-        self._clear_infusion_bleach_comparison("Click Fit & compare to fit drug (and optional sham) baseline curves.")
+        self._lick_qc_annotations = load_lick_qc_notes(
+            preview.raw.recording.path, preview.raw.sweep.name, self.settings_path
+        )
+        self._qc_save_dirty = False
         self._clear_infusion_bleach("Click Fit bleaching curve to fit the baseline for this sweep.")
         raw, processed = preview.raw, preview.processed
         self.recording_title.setText(f"{raw.recording.path.name}  ·  {raw.sweep.name}  ·  {raw.duration:.2f} s  ·  {raw.recording.fs:g} → {processed.output_hz:g} Hz")
@@ -802,9 +865,9 @@ class MainWindow(W.QMainWindow):
             save_settings(params, self.root, self.settings_path,
                           reward=reward, channels=self.channel_panel.selected, lick=self.lick_panel.parameters(),
                           overview={key: box.isChecked() for key, box in self.overview_checks.items()},
-                          overview_native=self.overview_native.selected, infusion=self.infusion_panel.parameters(),
+                          overview_native=self.overview_native.selected,
                           tone=self.tone_panel.parameters(), infusion_bleach=self.bleach_panel.parameters(),
-                          infusion_bleach_comparison=self.infusion_panel.bleach_parameters())
+                          infusion_multi=self.infusion_multi_panel.parameters())
         except (OSError, ValueError) as exc:
             if hasattr(self, "diagnostics"):
                 self.diagnostics.appendPlainText(f"Preferences could not be saved: {exc}")
@@ -814,6 +877,7 @@ class MainWindow(W.QMainWindow):
         if source != "none":
             self._reward_source_preference = source
         self.reward_result = None
+        self._base_reward_result = None
         self._reward_pending = False
         self.reward_panel.clear("Reward settings changed. Click Update reward analysis after applying any FP parameter changes.")
         self._clear_licks("Shared settings changed. Update the analysis after applying any FP parameter changes.")
@@ -827,6 +891,7 @@ class MainWindow(W.QMainWindow):
         self._qc_pending = False
         self.qc_panel.clear(message or "Update lick analysis to inspect events.")
         self.lick_result = None
+        self._base_lick_result = None
         if message is None:
             self.lick_panel.clear()
         else:
@@ -847,7 +912,7 @@ class MainWindow(W.QMainWindow):
         preview = self.preview
         alignment = preview.alignment
         lick_params = self.lick_panel.parameters()
-        current_reward = self.reward_result
+        current_reward = self._base_reward_result
         if current_reward is None:
             self.reward_panel.clear("Calculating reward-aligned FP and first-lick latencies…")
         self._clear_licks("Calculating lick-aligned FP…")
@@ -877,17 +942,57 @@ class MainWindow(W.QMainWindow):
     def _analyses_loaded(self, revision, result, lick, message):
         if revision != self._analysis_revision:
             return
-        self.reward_result = result
-        self.lick_result = lick
-        self.reward_panel.display(result)
-        if lick is None:
+        reward_reused = self.reward_result is not None and result is self._base_reward_result
+        self._base_reward_result = result
+        self._base_lick_result = lick
+        if not reward_reused:
+            self.reward_result = apply_reward_qc(result, self._lick_qc_annotations)
+            self.reward_panel.display(self.reward_result)
+        self.lick_result = apply_lick_qc(lick, self._lick_qc_annotations) if lick is not None else None
+        if self.lick_result is None:
             self.lick_panel.clear(message)
         else:
-            self.lick_panel.display(lick)
-        self.qc_panel.set_results(result, lick, self.preview.raw.duration)
+            self.lick_panel.display(self.lick_result)
+        self.qc_panel.set_results(self.reward_result, self.lick_result, self.preview.raw.duration, self._lick_qc_annotations)
         self._save_preferences()
-        self.status_label.setText(f"Preview ready · reward FP: {len(result.display.numbers)}/{len(result.trials)} trials · "
-                                  f"first licks: {int(np.sum(result.lick_counts))}. {result.message}")
+        self.status_label.setText(f"Preview ready · reward FP: {len(self.reward_result.display.numbers)}/{len(self.reward_result.trials)} trials · "
+                                  f"first licks: {int(np.sum(self.reward_result.lick_counts))}. {self.reward_result.message}")
+
+    def _qc_annotation_changed(self, key: str, edit: LickQCEdit):
+        prev = self._lick_qc_annotations.get(key, LickQCEdit())
+        norm = edit.normalized()
+        flags_changed = (norm.exclude_lick != prev.exclude_lick) or (norm.exclude_reward != prev.exclude_reward)
+        if norm.is_empty():
+            self._lick_qc_annotations.pop(key, None)
+        else:
+            self._lick_qc_annotations[key] = norm
+        if self._base_reward_result is not None:
+            self.reward_result = apply_reward_qc(self._base_reward_result, self._lick_qc_annotations)
+            self.reward_panel.display(self.reward_result)
+        if self._base_lick_result is not None:
+            self.lick_result = apply_lick_qc(self._base_lick_result, self._lick_qc_annotations)
+            self.lick_panel.display(self.lick_result)
+        self.qc_panel.refresh_qc(self.reward_result, self.lick_result, self._lick_qc_annotations)
+        self._qc_save_dirty = True
+        if flags_changed:
+            self._flush_lick_qc_notes()
+        else:
+            self._qc_save_timer.start()
+
+    def _flush_lick_qc_notes(self):
+        self._qc_save_timer.stop()
+        if not self._qc_save_dirty or self.preview is None:
+            return
+        try:
+            save_lick_qc_notes(
+                self.preview.raw.recording.path,
+                self.preview.raw.sweep.name,
+                self._lick_qc_annotations,
+                self.settings_path,
+            )
+            self._qc_save_dirty = False
+        except OSError as exc:
+            self.diagnostics.appendPlainText(f"Lick QC notes could not be saved: {exc}")
 
     def _clear_tones(self, message=None):
         self._tone_revision += 1
@@ -928,108 +1033,207 @@ class MainWindow(W.QMainWindow):
 
         self._job(lambda cancel, progress: analyze_tones(*inputs, cancel, progress), loaded, cancelled, failed)
 
-    def _clear_infusions(self, message=None):
-        self._infusion_revision += 1
-        if message is None:
-            self.infusion_panel.clear()
-        else:
-            self.infusion_panel.clear(message)
-
-    def _infusion_changed(self):
-        self._clear_infusions("Inputs changed. Update the infusion comparison.")
+    def _infusion_multi_changed(self):
+        self._infusion_multi_revision += 1
         self._save_preferences()
 
-    def _sham_changed(self):
-        if self.infusion_panel.sham is None:
-            self.sham_cache.clear()
-        self._clear_infusions("Sham selection changed. Update the infusion comparison.")
-        self._clear_infusion_bleach_comparison("Sham selection changed. Click Fit & compare to recalculate.")
-        self._save_preferences()
-
-    def browse_sham(self):
-        if self.preview is None or self.dirty or self.job is not None or self._closing:
+    def add_multi_files(self, paths: list[Path] | None = None):
+        if self.job is not None or self._closing:
             return
-        current = self.infusion_panel.sham
-        start = current.path.parent if current else self.preview.raw.recording.path.parent
-        filename, _ = W.QFileDialog.getOpenFileName(self, "Choose sham WaveSurfer recording", str(start), "WaveSurfer (*.h5)")
-        if filename:
-            self._job(lambda cancel, progress: inspect_h5(Path(filename)), self.infusion_panel.set_sham)
+        if paths is None:
+            start = str(self.root if self.root.is_dir() else self.root.parent)
+            selected, _ = W.QFileDialog.getOpenFileNames(self, "Add WaveSurfer H5 recordings", start, "WaveSurfer (*.h5)")
+            if not selected:
+                return
+            paths = [Path(p) for p in selected]
 
-    def compute_infusions(self):
-        if self.preview is None or self.dirty or self.job is not None or self._closing:
+        def inspect_many(cancel, progress):
+            loaded = []
+            warnings = []
+            for idx, path in enumerate(paths, 1):
+                checkpoint(cancel)
+                progress(f"Inspecting {idx}/{len(paths)}: {path.name}…")
+                try:
+                    rec = inspect_h5(path)
+                    mouse, drug = suggest_mouse_and_drug(rec.path)
+                    loaded.append((rec, rec.sweeps[0].name, mouse, drug))
+                except (OSError, ValueError, KeyError) as exc:
+                    warnings.append(f"{path.name}: {exc}")
+            return loaded, warnings
+
+        def done(payload):
+            loaded, warnings = payload
+            added = self.infusion_multi_panel.add_recordings(loaded)
+            msg = f"Added {added} recording(s) to multi-comparison."
+            if warnings:
+                msg += " Warnings: " + "; ".join(warnings)
+            self.status_label.setText(msg)
+
+        self._job(inspect_many, done)
+
+    def scan_multi_folder(self, folder: Path | None = None):
+        if self.job is not None or self._closing:
             return
-        self._clear_infusions("Calculating infusion comparison…")
-        revision = self._infusion_revision
-        preview, panel = self.preview, self.infusion_panel
-        params = panel.parameters()
-        sham = (panel.sham, panel.sham_sweep.currentData()) if panel.sham else None
-        sham_cache = self.sham_cache
+        if folder is None:
+            start = str(self.root if self.root.is_dir() else self.root.parent)
+            chosen = W.QFileDialog.getExistingDirectory(self, "Scan folder for WaveSurfer H5 files", start)
+            if not chosen:
+                return
+            folder = Path(chosen)
+        folder = Path(folder)
 
-        def loaded(result):
-            if revision == self._infusion_revision:
-                panel.display(result)
-                self.status_label.setText("Infusion comparison ready.")
+        def scan_h5(cancel, progress):
+            files = sorted(folder.rglob("*.h5"))
+            recordings, warnings = [], []
+            for idx, path in enumerate(files, 1):
+                checkpoint(cancel)
+                progress(f"Scanning {idx}/{len(files)}: {path.name}…")
+                try:
+                    recordings.append(inspect_h5(path))
+                except (OSError, ValueError, KeyError) as exc:
+                    warnings.append(f"{path.name}: {exc}")
+            return recordings, warnings
 
-        def failed(message):
-            if revision == self._infusion_revision:
-                panel.clear(message)
+        def done(payload):
+            recordings, warnings = payload
+            if not recordings:
+                self.status_label.setText(f"No readable H5 recordings found under {folder}.")
+                return
+            dlg = ScanFolderDialog(folder, recordings, self)
+            if dlg.exec() == W.QDialog.DialogCode.Accepted:
+                chosen = dlg.selected_recordings()
+                added = self.infusion_multi_panel.add_recordings(chosen)
+                msg = f"Added {added} recording(s) from {folder.name or folder}."
+                if warnings:
+                    msg += f" ({len(warnings)} skipped)"
+                self.status_label.setText(msg)
+            else:
+                self.status_label.setText("Folder scan cancelled.")
 
-        def cancelled():
-            failed("Infusion comparison cancelled. Update to retry.")
-            self.status_label.setText("Infusion comparison cancelled.")
+        self._job(scan_h5, done)
 
-        self._job(lambda cancel, progress: compare_infusions(preview, params, sham, cancel, progress, sham_cache=sham_cache),
-                  loaded, cancelled, failed)
-
-    def _clear_infusion_bleach_comparison(self, message=None):
-        self._infusion_bleach_comp_revision += 1
-        panel = self.infusion_panel.bleach_comparison
-        if message is None:
-            panel.clear()
-        else:
-            panel.clear(message)
-
-    def _infusion_bleach_comp_changed(self):
-        self._clear_infusion_bleach_comparison("Inputs changed. Click Fit & compare to recalculate.")
-        self._save_preferences()
-
-    def compute_infusion_bleach_comparison(self):
-        if self.preview is None or self.dirty or self.job is not None or self._closing:
+    def save_multi_dataset(self):
+        if self.job is not None or self._closing:
             return
-        preview = self.preview
-        panel = self.infusion_panel.bleach_comparison
+        entries = self.infusion_multi_panel.entries()
+        if not entries:
+            self._error("Add at least one recording before saving a dataset list.")
+            return
         try:
-            params = panel.parameters()
+            params = self.infusion_multi_panel.parameters()
+            params.validate()
+            proc = self.infusion_multi_panel.processing_parameters()
         except ValueError as exc:
-            self._clear_infusion_bleach_comparison(str(exc))
             self._error(str(exc))
             return
-        self._clear_infusion_bleach_comparison("Fitting drug and sham baseline curves…")
-        revision = self._infusion_bleach_comp_revision
-        sham = (self.infusion_panel.sham, self.infusion_panel.sham_sweep.currentData()) if self.infusion_panel.sham else None
-        sham_cache = self.sham_cache
+        start = str(PROJECT_ROOT / "infusion_dataset.json")
+        filename, _ = W.QFileDialog.getSaveFileName(self, "Save infusion comparison list", start, "Dataset JSON (*.json)")
+        if not filename:
+            return
+        try:
+            save_multi_dataset_file(Path(filename), entries, params, proc)
+            self.status_label.setText(f"Dataset list saved: {filename}")
+        except OSError as exc:
+            self._error(f"Could not save dataset list: {exc}")
+
+    def load_multi_dataset(self, path: Path | None = None):
+        if self.job is not None or self._closing:
+            return
+        if path is None:
+            start = str(PROJECT_ROOT)
+            filename, _ = W.QFileDialog.getOpenFileName(self, "Load infusion comparison list", start, "Dataset JSON (*.json)")
+            if not filename:
+                return
+            path = Path(filename)
+        path = Path(path)
+
+        def load_task(cancel, progress):
+            checkpoint(cancel)
+            progress(f"Reading {path.name}…")
+            entries, params, proc, warnings = load_multi_dataset_file(path)
+            rec_map = {}
+            for idx, entry in enumerate(entries, 1):
+                checkpoint(cancel)
+                resolved = entry.path.resolve()
+                if resolved not in rec_map:
+                    progress(f"Inspecting {idx}/{len(entries)}: {entry.path.name}…")
+                    try:
+                        rec_map[resolved] = inspect_h5(resolved)
+                    except (OSError, ValueError, KeyError) as exc:
+                        warnings.append(f"{entry.path.name}: {exc}")
+            return entries, rec_map, params, proc, warnings
+
+        def done(payload):
+            entries, rec_map, params, proc, warnings = payload
+            self.infusion_multi_panel.apply_loaded_dataset(entries, rec_map, params, proc)
+            msg = f"Loaded {len(entries)} recording(s) from {path.name}."
+            if warnings:
+                msg += " Warnings: " + "; ".join(warnings)
+            self.status_label.setText(msg)
+
+        self._job(load_task, done)
+
+    def compute_infusion_multi(self):
+        if self.job is not None or self._closing:
+            return
+        panel = self.infusion_multi_panel
+        entries = panel.entries()
+        if not entries:
+            self._error("Add at least one H5 recording before running the comparison.")
+            return
+        try:
+            params = panel.parameters()
+            params.validate()
+            proc = panel.processing_parameters()
+        except ValueError as exc:
+            panel.clear_results(str(exc))
+            self._error(str(exc))
+            return
+
+        self._infusion_multi_revision += 1
+        revision = self._infusion_multi_revision
+        recordings = panel.recordings_map()
+        cache = self.multi_sweep_cache
+        panel.clear_results("Running multi-infusion comparison…")
+
+        def run_task(cancel, progress):
+            return compute_multi_infusions(
+                entries,
+                proc,
+                params,
+                recordings=recordings,
+                cache=cache,
+                cancel=cancel,
+                progress=progress,
+            )
 
         def loaded(result):
-            if revision == self._infusion_bleach_comp_revision:
+            if revision == self._infusion_multi_revision:
                 panel.display(result)
                 self._save_preferences()
-                self.status_label.setText("Infusion bleaching comparison ready.")
+                inc = sum(1 for er in result.entries if er.status == "included")
+                self.status_label.setText(
+                    f"Infusion multi-comparison ready · {inc}/{len(result.entries)} recording(s) · "
+                    f"{len(result.mice)} mouse/mice · {len(result.drugs)} drug(s)."
+                )
 
         def failed(message):
-            if revision == self._infusion_bleach_comp_revision:
-                panel.clear(message)
+            if revision == self._infusion_multi_revision:
+                panel.clear_results(message)
 
         def cancelled():
-            failed("Infusion bleaching comparison cancelled. Click Fit & compare to retry.")
-            self.status_label.setText("Infusion bleaching comparison cancelled.")
+            failed("Multi-infusion comparison cancelled. Click Run comparison to retry.")
+            self.status_label.setText("Multi-infusion comparison cancelled.")
 
+        self._job(run_task, loaded, cancelled, failed)
+
+    def export_infusion_multi(self):
+        result = self.infusion_multi_panel.result
+        if result is None or self.job is not None or self._closing:
+            return
         self._job(
-            lambda cancel, progress: compare_infusion_bleach(
-                preview, params, sham, cancel, progress, sham_cache=sham_cache
-            ),
-            loaded,
-            cancelled,
-            failed,
+            lambda cancel, progress: export_infusion_multi(PROJECT_ROOT / "exports", result, cancel, progress),
+            lambda path: self.status_label.setText(f"Multi-comparison export saved: {path}"),
         )
 
     def _clear_infusion_bleach(self, message=None):
@@ -1099,7 +1303,7 @@ class MainWindow(W.QMainWindow):
                   lambda: self.qc_panel.summary.setText("QC loading cancelled. Select an event to retry."))
 
     def _tab_changed(self, *_):
-        if self.plot_tabs.currentWidget() is self.qc_panel and self.qc_panel.center is not None:
+        if self.plot_tabs.currentWidget() is self.lick_workspace and self.qc_panel.center is not None:
             self.seek(self.qc_panel.center)
 
     def _play_qc(self, start, end):
@@ -1134,7 +1338,6 @@ class MainWindow(W.QMainWindow):
         self.channel_panel.set_time(self.current_time)
         self.overview_native.set_time(self.current_time)
         self.qc_panel.set_time(self.current_time)
-        self.infusion_panel.set_time(self.current_time)
         self.bleach_panel.set_time(self.current_time)
         for control, value in ((self.slider, int(self.current_time / self.preview.raw.duration * 1000000)),
                                (self.time_spin, self.current_time)):
@@ -1191,7 +1394,6 @@ class MainWindow(W.QMainWindow):
         if self.preview:
             self.channel_panel.fit()
             self.overview_native.fit()
-            self.infusion_panel.fit()
             self.bleach_panel.fit()
             self.plots["envelope"].setXRange(0, self.preview.raw.duration, padding=.01)
             self._fit_signal_y("envelope", self.preview.processed.envelope)
@@ -1264,19 +1466,19 @@ class MainWindow(W.QMainWindow):
     def export(self):
         if not self.preview or self.dirty or self.job:
             return
+        self._flush_lick_qc_notes()
         preview = self.preview
-        reward, lick, infusion = self.reward_result, self.lick_result, self.infusion_panel.result
+        reward, lick = self.reward_result, self.lick_result
         tone = self.tone_panel.result
         bleach = self.bleach_panel.result
-        bleach_comparison = self.infusion_panel.bleach_comparison.result
         self._job(lambda cancel, progress: export_result(PROJECT_ROOT / "exports", preview.raw, preview.session,
                   preview.processed, preview.params, preview.alignment, cancel, progress, reward=reward, lick=lick,
-                  green=preview.green_processed, infusion=infusion, tone=tone, infusion_bleach=bleach,
-                  infusion_bleach_comparison=bleach_comparison),
+                  green=preview.green_processed, tone=tone, infusion_bleach=bleach),
                   lambda path: self.status_label.setText(f"Export saved: {path}"))
 
     def closeEvent(self, event):
         self._closing = True
+        self._flush_lick_qc_notes()
         self.pause()
         self.cancel_job()
         self._stop_decoder()
@@ -1291,5 +1493,5 @@ class MainWindow(W.QMainWindow):
             QtCore.QTimer.singleShot(100, self.close)
         else:
             self.timer.stop()
-            self.sham_cache.clear()
+            self.multi_sweep_cache.clear()
             event.accept()

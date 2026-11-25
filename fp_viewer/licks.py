@@ -1,14 +1,14 @@
 """FP epochs centered on reward first licks and voluntary lick bout onsets."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import numpy as np
 
 from .data import RawRecording, SessionData, piezo_samples
 from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid
 from .processing import Processed, checkpoint
-from .rewards import RewardAnalysis, RewardParameters, piezo_intervals
+from .rewards import LickQCEdit, RewardAnalysis, RewardParameters, lick_event_key, piezo_intervals
 from .sync import Alignment
 
 LICK_GROUPS = (
@@ -78,7 +78,9 @@ class LickAnalysis:
             "sem": "Sample SD across included events divided by sqrt(n); unavailable for n < 2",
             "groups": {key: {"detected": group.detected, "included_events": group.dff.numbers,
                              "included_z_events": group.z.numbers if group.z is not None else None,
+                             "qc_excluded_events": [e["event"] for e in group.events if e.get("qc_excluded")],
                              "message": group.message, "events": group.events} for key, group in self.groups.items()},
+            "qc_notes_count": sum(1 for group in self.groups.values() for e in group.events if e.get("qc_note")),
         }
 
 
@@ -120,6 +122,9 @@ def _event(number, onset, *, reward_row=None, status=None):
         "reward_onset_s": reward_row["onset_s"] if reward_row else None,
         "first_lick_latency_s": reward_row["first_lick_latency_s"] if reward_row else None,
         "fp_status": status,
+        "auto_fp_status": status,
+        "qc_excluded": False,
+        "qc_note": "",
     }
 
 
@@ -180,8 +185,64 @@ def analyze_licks(raw: RawRecording, session: SessionData, processed: Processed,
                 progress(f"Analyzing {label.lower()} {index + 1} / {len(events)}…")
             add_trial(processed, relative, params.pre_s, params.post_s, raw.duration,
                       event, event["event"], dff, z, reward.params.baseline_mode)
+            event["auto_fp_status"] = event["fp_status"]
+            if "z_status" in event:
+                event["auto_z_status"] = event["z_status"]
         groups[key] = LickGroup(events, average(*dff, len(relative)),
                                average(*z, len(relative)) if z is not None else None, message)
     checkpoint(cancel)
     timing = "native WaveSurfer piezo" if raw.piezo_voltage is not None else alignment.status
     return LickAnalysis(params, reward.params, reward.source_label, timing, mask, relative, groups)
+
+
+def apply_lick_qc(base: LickAnalysis, annotations: dict[str, LickQCEdit] | None) -> LickAnalysis:
+    """Return a copy of `base` filtered by lick-level QC exclusions without mutating `base`."""
+    notes = annotations or {}
+    size = len(base.time_s)
+    new_groups: dict[str, LickGroup] = {}
+    for key, group in base.groups.items():
+        dff_map = {num: trace for num, trace in zip(group.dff.numbers, group.dff.trials)}
+        z_map = {num: trace for num, trace in zip(group.z.numbers, group.z.trials)} if group.z is not None else {}
+        events: list[dict] = []
+        dff_nums, dff_traces = [], []
+        z_nums, z_traces = [], []
+        for ev in group.events:
+            copy_ev = dict(ev)
+            auto_fp = copy_ev.get("auto_fp_status", copy_ev["fp_status"])
+            copy_ev["auto_fp_status"] = auto_fp
+            has_z = "auto_z_status" in copy_ev or "z_status" in copy_ev
+            auto_z = copy_ev.get("auto_z_status", copy_ev.get("z_status"))
+            if has_z:
+                copy_ev["auto_z_status"] = auto_z
+
+            edit = notes.get(lick_event_key(key, copy_ev))
+            clean_note = edit.normalized().note if edit is not None else ""
+            excluded = bool(edit and edit.exclude_lick)
+            copy_ev["qc_note"] = clean_note
+            copy_ev["qc_excluded"] = excluded
+
+            if excluded:
+                copy_ev["fp_status"] = "qc_excluded" if auto_fp == "included" else auto_fp
+                if has_z:
+                    copy_ev["z_status"] = "qc_excluded" if auto_z == "included" else auto_z
+            else:
+                copy_ev["fp_status"] = auto_fp
+                if has_z:
+                    copy_ev["z_status"] = auto_z
+
+            num = copy_ev["event"]
+            if copy_ev["fp_status"] == "included" and num in dff_map:
+                dff_nums.append(num)
+                dff_traces.append(dff_map[num])
+            if group.z is not None and copy_ev.get("z_status") == "included" and num in z_map:
+                z_nums.append(num)
+                z_traces.append(z_map[num])
+            events.append(copy_ev)
+
+        new_groups[key] = LickGroup(
+            events,
+            average(dff_nums, dff_traces, size),
+            average(z_nums, z_traces, size) if group.z is not None else None,
+            group.message,
+        )
+    return replace(base, groups=new_groups)

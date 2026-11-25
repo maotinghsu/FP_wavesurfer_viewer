@@ -78,16 +78,6 @@ def _populate_all_tabs(win: MainWindow):
     win.qc_panel.hit.setData([0.0], [0.08])
     win.qc_panel.fp_curves["red"].setData(rt, np.cos(rt))
 
-    for key in win.infusion_panel.mean_curves:
-        m, lo, hi = win.infusion_panel.mean_curves[key]
-        m.setData(rt, np.sin(rt))
-        lo.setData(rt, np.sin(rt) - 0.15)
-        hi.setData(rt, np.sin(rt) + 0.15)
-    win.infusion_panel.envelope.setData(rt, np.cos(rt) + 1.0)
-    win.infusion_panel.f0.setData(rt, np.ones_like(rt))
-    win.infusion_panel.fit_region.setRegion((-5.0, 0.0))
-    win.infusion_panel.fit_region.show()
-
     win.bleach_panel.envelope_curve.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
     win.bleach_panel.f0_curve.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
     win.bleach_panel.corrected_raw_curve.setData(t, np.sin(t * 0.1) * 5.0)
@@ -99,11 +89,24 @@ def _populate_all_tabs(win: MainWindow):
         r.setRegion((0.0, 20.0))
         r.show()
 
-    bc = win.infusion_panel.bleach_comparison
-    bc.drug_env_curve.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
-    bc.drug_f0_curve.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
-    bc.drug_raw_curve.setData(t, np.sin(t * 0.1))
-    bc.drug_smooth_curve.setData(t, np.sin(t * 0.1) * 0.5)
+    mp = win.infusion_multi_panel
+    c_drug = mp.within_main_plot.plot(rt, np.sin(rt) * 4.0, pen=pg.mkPen("#ad4057", width=1.6), name="Cocaine")
+    mp._within_drug_curves.append(c_drug)
+    mp.within_qc_env.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
+    mp.within_qc_f0.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
+    mp.within_baseline_region.setRegion((-10.0, 0.0))
+    mp.within_baseline_region.show()
+
+    lo = mp.across_main_plot.plot(rt, np.sin(rt) - 0.2, pen=pg.mkPen((0, 0, 0, 0)))
+    hi = mp.across_main_plot.plot(rt, np.sin(rt) + 0.2, pen=pg.mkPen((0, 0, 0, 0)))
+    band = pg.FillBetweenItem(lo, hi, brush=pg.mkBrush(173, 64, 87, 45))
+    mp.across_main_plot.addItem(band)
+    mean_c = mp.across_main_plot.plot(rt, np.sin(rt), pen=pg.mkPen("#ad4057", width=2.0), name="Cocaine (n=2)")
+    mp._across_items.extend([lo, hi, band, mean_c])
+    mp.across_qc_env.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
+    mp.across_qc_f0.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
+    mp.across_baseline_region.setRegion((-10.0, 0.0))
+    mp.across_baseline_region.show()
 
 
 def test_every_figure_exports_in_all_formats(app, tmp_path):
@@ -120,21 +123,23 @@ def test_every_figure_exports_in_all_formats(app, tmp_path):
             assert plot.vb.menuEnabled() is True
 
         canvases = [
-            ("overview", 0, None, win.graphics),
-            ("reward", 1, None, win.reward_panel.graphics),
-            ("channels", 2, None, win.channel_panel.graphics),
-            ("tone", 3, None, win.tone_panel.graphics),
-            ("lick", 4, None, win.lick_panel.graphics),
-            ("lick_qc", 5, None, win.qc_panel.graphics),
-            ("infusion_epoch", 6, 0, win.infusion_panel.graphics),
-            ("infusion_bleach_comp", 6, 1, win.infusion_panel.bleach_comparison.graphics),
-            ("infusion_bleach", 7, None, win.bleach_panel.graphics),
+            ("overview", "preview", 0, win.graphics),
+            ("reward", "preview", 1, win.reward_panel.graphics),
+            ("channels", "preview", 2, win.channel_panel.graphics),
+            ("tone", "preview", 3, win.tone_panel.graphics),
+            ("lick", "preview", 4, win.lick_panel.graphics),
+            ("lick_qc", "preview", 4, win.qc_panel.graphics),
+            ("infusion_bleach", "preview", 5, win.bleach_panel.graphics),
+            ("infusion_multi_within", "infusion", 0, win.infusion_multi_panel.within_graphics),
+            ("infusion_multi_across", "infusion", 1, win.infusion_multi_panel.across_graphics),
         ]
 
-        for name, tab_idx, sub_idx, graphics in canvases:
-            win.plot_tabs.setCurrentIndex(tab_idx)
-            if sub_idx is not None:
-                win.infusion_panel.sub_tabs.setCurrentIndex(sub_idx)
+        for name, mode, tab_idx, graphics in canvases:
+            win.set_mode(mode)
+            if mode == "preview":
+                win.plot_tabs.setCurrentIndex(tab_idx)
+            else:
+                win.infusion_multi_panel.view_tabs.setCurrentIndex(tab_idx)
             QtWidgets.QApplication.processEvents()
 
             scene = graphics.scene()

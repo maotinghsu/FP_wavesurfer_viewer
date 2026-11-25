@@ -1,7 +1,7 @@
 """Reward-triggered fluorescence and first-lick latency analysis."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 
@@ -9,6 +9,32 @@ from .data import RawRecording, SessionData, piezo_samples
 from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid
 from .processing import Processed, checkpoint
 from .sync import Alignment
+
+
+@dataclass(frozen=True)
+class LickQCEdit:
+    exclude_lick: bool = False
+    exclude_reward: bool = False
+    note: str = ""
+
+    def normalized(self) -> "LickQCEdit":
+        clean_note = " ".join(self.note.splitlines()).strip()
+        return LickQCEdit(bool(self.exclude_lick), bool(self.exclude_reward), clean_note)
+
+    def is_empty(self) -> bool:
+        return not self.exclude_lick and not self.exclude_reward and not self.note.strip()
+
+
+def lick_event_key(group: str, event: dict) -> str:
+    if group == "reward_first_lick":
+        anchor = event.get("reward_onset_s")
+        if anchor is not None:
+            return f"{group}|t:{float(anchor):.6f}"
+        return f"{group}|n:{event['event']}"
+    onset = event.get("onset_s")
+    if onset is not None:
+        return f"{group}|t:{float(onset):.6f}"
+    return f"{group}|n:{event['event']}"
 
 @dataclass(frozen=True)
 class RewardParameters:
@@ -61,6 +87,8 @@ class RewardAnalysis:
                 "message": self.message, "trials": self.trials,
                 "included_fp_trials": self.dff.numbers,
                 "included_z_trials": self.z.numbers if self.z is not None else None,
+                "qc_excluded_trials": [t["trial"] for t in self.trials if t.get("qc_excluded")],
+                "qc_notes_count": sum(1 for t in self.trials if t.get("qc_note")),
                 "zscore": "Optional; each corrected trial uses its own pre-event mean and sample SD (ddof=1)",
                 "lick_rule": "First native piezo sample >= threshold at/after reward, before the next reward and within the post window; no interpolation",
                 "histogram_unit": "Trial count; at most one first lick per reward",
@@ -149,6 +177,12 @@ def analyze_rewards(raw: RawRecording, session: SessionData, processed: Processe
                                  onset + params.post_s, params.lick_threshold_v, next_reward,
                                  gap_starts, gap_ends, 1.5 * dt)
         row["lick_status"] = status
+        row["auto_fp_status"] = row["fp_status"]
+        row["auto_lick_status"] = status
+        if "z_status" in row:
+            row["auto_z_status"] = row["z_status"]
+        row["qc_excluded"] = False
+        row["qc_note"] = ""
         if hit is not None:
             first_lick_times[number] = hit
             row["first_lick_latency_s"] = float(hit - onset)
@@ -160,3 +194,66 @@ def analyze_rewards(raw: RawRecording, session: SessionData, processed: Processe
     return RewardAnalysis(params, source_label, message, relative, average(*dff, len(relative)),
                           average(*z, len(relative)) if z is not None else None,
                           trials, edges, counts, first_lick_times)
+
+
+def apply_reward_qc(base: RewardAnalysis, annotations: dict[str, LickQCEdit] | None) -> RewardAnalysis:
+    """Return a copy of `base` filtered by reward-level QC exclusions without mutating `base`."""
+    notes = annotations or {}
+    dff_map = {num: trace for num, trace in zip(base.dff.numbers, base.dff.trials)}
+    z_map = {num: trace for num, trace in zip(base.z.numbers, base.z.trials)} if base.z is not None else {}
+    size = len(base.time_s)
+
+    filtered_trials: list[dict] = []
+    dff_nums, dff_traces = [], []
+    z_nums, z_traces = [], []
+    latencies: list[float] = []
+
+    for row in base.trials:
+        copy_row = dict(row)
+        auto_fp = copy_row.get("auto_fp_status", copy_row["fp_status"])
+        auto_lick = copy_row.get("auto_lick_status", copy_row["lick_status"])
+        copy_row["auto_fp_status"] = auto_fp
+        copy_row["auto_lick_status"] = auto_lick
+        has_z = "auto_z_status" in copy_row or "z_status" in copy_row
+        auto_z = copy_row.get("auto_z_status", copy_row.get("z_status"))
+        if has_z:
+            copy_row["auto_z_status"] = auto_z
+
+        key = lick_event_key("reward_first_lick", {"reward_onset_s": copy_row["onset_s"], "event": copy_row["trial"]})
+        edit = notes.get(key)
+        clean_note = edit.normalized().note if edit is not None else ""
+        excluded = bool(edit and edit.exclude_reward)
+        copy_row["qc_note"] = clean_note
+        copy_row["qc_excluded"] = excluded
+
+        if excluded:
+            copy_row["fp_status"] = "qc_excluded" if auto_fp == "included" else auto_fp
+            if has_z:
+                copy_row["z_status"] = "qc_excluded" if auto_z == "included" else auto_z
+            copy_row["lick_status"] = "qc_excluded" if auto_lick == "detected" else auto_lick
+        else:
+            copy_row["fp_status"] = auto_fp
+            if has_z:
+                copy_row["z_status"] = auto_z
+            copy_row["lick_status"] = auto_lick
+
+        num = copy_row["trial"]
+        if copy_row["fp_status"] == "included" and num in dff_map:
+            dff_nums.append(num)
+            dff_traces.append(dff_map[num])
+        if base.z is not None and copy_row.get("z_status") == "included" and num in z_map:
+            z_nums.append(num)
+            z_traces.append(z_map[num])
+        if copy_row["lick_status"] == "detected" and copy_row["first_lick_latency_s"] is not None:
+            latencies.append(copy_row["first_lick_latency_s"])
+        filtered_trials.append(copy_row)
+
+    counts, _ = np.histogram(latencies, bins=base.bin_edges_s)
+    return replace(
+        base,
+        dff=average(dff_nums, dff_traces, size),
+        z=average(z_nums, z_traces, size) if base.z is not None else None,
+        trials=filtered_trials,
+        lick_counts=counts,
+        first_lick_times_s=dict(base.first_lick_times_s),
+    )
