@@ -5,6 +5,8 @@ from dataclasses import asdict, fields, replace
 from datetime import datetime
 from pathlib import Path
 
+from .gonogo import GoNoGoParameters
+from .gonogo_multi import MultiGoNoGoParameters
 from .infusions import InfusionParameters
 from .infusion_bleach import InfusionBleachComparisonParameters, InfusionBleachParameters
 from .infusion_multi import MultiInfusionParameters
@@ -23,7 +25,10 @@ def load_settings(path: Path | None = None) -> tuple[Parameters, Path]:
         known = {f.name for f in fields(Parameters)}
         params = Parameters(**{k: v for k, v in value.get("parameters", {}).items() if k in known})
         # Validate preferences independently of a particular acquisition rate.
-        validation_fs = max(20000., params.output_hz, 2 * (max(params.carrier_hz, params.green_carrier_hz) + params.lowpass_hz) + 1)
+        if params.processing_mode == "interleaved_ttl":
+            validation_fs = max(20000., 2000.0 / max(params.ttl_avg_ms, 0.05))
+        else:
+            validation_fs = max(20000., params.output_hz, 2 * (max(params.carrier_hz, params.green_carrier_hz) + params.lowpass_hz) + 1)
         params.validate(validation_fs)
         root = Path(value.get("data_root", str(PROJECT_ROOT / "MTH171")))
         return params, root
@@ -138,8 +143,32 @@ def load_tone_settings(path: Path | None = None) -> ToneParameters:
         return ToneParameters()
 
 
+def load_gonogo_settings(path: Path | None = None) -> GoNoGoParameters:
+    path = path or PROJECT_ROOT / "settings.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        known = {f.name for f in fields(GoNoGoParameters)}
+        params = GoNoGoParameters(**{k: v for k, v in value.get("gonogo_analysis", {}).items() if k in known})
+        params.validate()
+        return params
+    except (OSError, ValueError, TypeError, AttributeError):
+        return GoNoGoParameters()
+
+
+def load_gonogo_multi_settings(path: Path | None = None) -> MultiGoNoGoParameters:
+    path = path or PROJECT_ROOT / "settings.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        known = {f.name for f in fields(MultiGoNoGoParameters)}
+        params = MultiGoNoGoParameters(**{k: v for k, v in value.get("gonogo_multi", {}).items() if k in known})
+        params.validate()
+        return params
+    except (OSError, ValueError, TypeError, AttributeError):
+        return MultiGoNoGoParameters()
+
+
 def load_overview_settings(path: Path | None = None):
-    defaults = dict(red=True, green=True, syringe=True, piezo=True)
+    defaults = dict(red=True, green=True, dark=False, syringe=True, piezo=True)
     try:
         value = json.loads((path or PROJECT_ROOT / "settings.json").read_text(encoding="utf-8"))
         saved = value.get("overview_channels", {})
@@ -167,7 +196,9 @@ def save_settings(params: Parameters, root: Path, path: Path | None = None,
                   tone: ToneParameters | None = None,
                   infusion_bleach: InfusionBleachParameters | None = None,
                   infusion_bleach_comparison: InfusionBleachComparisonParameters | None = None,
-                  infusion_multi: MultiInfusionParameters | None = None) -> None:
+                  infusion_multi: MultiInfusionParameters | None = None,
+                  gonogo: GoNoGoParameters | None = None,
+                  gonogo_multi: MultiGoNoGoParameters | None = None) -> None:
     path = path or PROJECT_ROOT / "settings.json"
     temporary = path.with_suffix(".tmp")
     try:
@@ -197,6 +228,10 @@ def save_settings(params: Parameters, root: Path, path: Path | None = None,
         value["infusion_bleach_comparison"] = asdict(infusion_bleach_comparison)
     if infusion_multi is not None:
         value["infusion_multi"] = asdict(infusion_multi)
+    if gonogo is not None:
+        value["gonogo_analysis"] = asdict(gonogo)
+    if gonogo_multi is not None:
+        value["gonogo_multi"] = asdict(gonogo_multi)
     temporary.write_text(json.dumps(value, indent=2), encoding="utf-8")
     os.replace(temporary, path)
 

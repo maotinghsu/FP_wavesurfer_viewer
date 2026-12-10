@@ -7,9 +7,11 @@ import h5py
 import numpy as np
 import pytest
 
-from fp_viewer.data import discover, inspect_h5, inspect_session, load_recording, load_session, pairing_candidates
+from fp_viewer.data import SoundTrial, discover, inspect_h5, inspect_session, load_recording, load_session, pairing_candidates
 from fp_viewer.processing import Parameters
-from fp_viewer.sync import align, manual_alignment
+from fp_viewer.rewards import RewardParameters, reward_onsets
+from fp_viewer.sync import align, align_sweep, manual_alignment
+from fp_viewer.tones import mirrored_edges
 from fp_viewer.video import frame_index
 
 
@@ -189,3 +191,72 @@ def test_load_session_supports_mp4_and_rejects_ambiguous_videos(example):
     ambiguous = load_session(folder)
     assert not ambiguous.cameras
     assert any("expected one video (.avi/.mp4), found 2" in w for w in ambiguous.warnings)
+
+
+def test_gonogo_discovery_subsequence_alignment_and_resilient_piezo(example, tmp_path):
+    h5, folder, _, _ = example
+    data_root = tmp_path / "Data"
+    ws_dir = data_root / "Wavesurfer" / "MTH171"
+    gn_dir = data_root / "Go_NoGo" / "MTH" / "Pretraining" / "MTH171_Pretraining_sess"
+    ws_dir.mkdir(parents=True)
+    gn_dir.parent.mkdir(parents=True)
+    copied_h5 = ws_dir / "MTH171_Pretraining_0001.h5"
+    shutil.copy2(h5, copied_h5)
+    shutil.copytree(folder, gn_dir)
+
+    # Corrupt one Harp timestamp backward in PiezoTrace.csv to verify resilient filtering + warning.
+    piezo_path = gn_dir / "PiezoTrace.csv"
+    lines = piezo_path.read_text(encoding="utf-8").splitlines()
+    t_bad, v_bad = lines[100].split(",")
+    lines[100] = f"{float(t_bad) - 0.5:.6f},{v_bad}"
+    piezo_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    found = discover(copied_h5)
+    assert [s.path for s in found.sessions] == [gn_dir.resolve()]
+    sess = load_session(gn_dir)
+    assert len(sess.piezo_time) == 6999
+    assert any("dropped 1 out-of-order" in w for w in sess.warnings)
+
+    # Extra leading & trailing WaveSurfer pulses outside the session boundaries.
+    host = np.array([4.5, 7.5, 8.1, 9.6, 11.2])
+    offset, scale = 53.0, 0.99995
+    ws_match = host * scale + offset
+    ws_extra = np.r_[15.0, ws_match, 95.0]
+    aligned = align_sweep(ws_extra, host, duration=100.0, session_duration=15.0)
+    assert aligned.status == "automatic"
+    assert aligned.matched == len(host)
+    assert aligned.first_ws_index == 1
+    assert aligned.offset_s == pytest.approx(offset, abs=1e-6)
+    assert aligned.scale == pytest.approx(scale, abs=1e-8)
+
+    # Periodic pulses remain rejected as ambiguous when shifted matches are valid.
+    periodic_host = np.array([10.0, 20.0, 30.0, 40.0])
+    periodic_ws = np.array([5.0, 15.0, 25.0, 35.0, 45.0, 55.0])
+    assert not align_sweep(periodic_ws, periodic_host, duration=60.0, session_duration=42.0).usable
+
+    # Mirrored NI reward and tone edge recovery must respect alignment.first_ws_index.
+    raw = load_recording(found.recordings[0], "sweep_0001", Parameters())
+    raw_extra = type(raw)(
+        recording=raw.recording,
+        sweep=raw.sweep,
+        fp=raw.fp,
+        alignment_intervals=np.column_stack((ws_extra, ws_extra + 0.04)),
+        alignment_rises=ws_extra,
+        syringe_intervals=raw.syringe_intervals,
+        params=raw.params,
+    )
+    sess.do3_host = host
+    sess.do3_fall_host = host + 0.04
+    sess.p0_host = np.array([4.5, 9.6])
+    onsets, label, _ = reward_onsets(raw_extra, sess, aligned, RewardParameters(source="auto"))
+    assert "NI edges" in label
+    assert np.allclose(onsets, ws_match[[0, 3]])
+
+    edges = mirrored_edges(
+        [SoundTrial(1, 10, 7.5, 7.54, "completed")],
+        sess,
+        raw_extra,
+        aligned,
+        cancel=None,
+    )
+    assert edges == {1: pytest.approx(float(ws_match[1]))}

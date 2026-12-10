@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field, replace
 import numpy as np
 
 from .data import RawRecording, SessionData, piezo_samples
-from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid
+from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid, prepare_event_processed
 from .processing import Processed, checkpoint
 from .sync import Alignment
 
@@ -76,13 +76,17 @@ class RewardAnalysis:
     bin_edges_s: np.ndarray
     lick_counts: np.ndarray
     first_lick_times_s: dict[int, float] = field(default_factory=dict)
+    sweep_bleach_detrend: bool = False
+    baseline_method: str = ""
 
     @property
     def display(self):
         return self.z if self.z is not None else self.dff
 
     def metadata(self):
-        return {"parameters": asdict(self.params), "baseline_method": BASELINE_DESCRIPTIONS[self.params.baseline_mode],
+        return {"parameters": asdict(self.params),
+                "baseline_method": self.baseline_method or BASELINE_DESCRIPTIONS[self.params.baseline_mode],
+                "sweep_bleach_detrend": bool(self.sweep_bleach_detrend),
                 "source": self.source_label,
                 "message": self.message, "trials": self.trials,
                 "included_fp_trials": self.dff.numbers,
@@ -110,15 +114,19 @@ def reward_onsets(raw: RawRecording, session: SessionData, alignment: Alignment,
     if not alignment.usable:
         return np.empty(0), "P0 rewards", "Session timing is unresolved. Resolve timing, or explicitly select measured alignment-channel reward pulses."
     # Prefer measured NI edges when the P0 command also generated a DO3 edge.
-    # This also handles P0 being a subset of a larger DO3 pulse sequence.
-    if alignment.status == "automatic" and len(session.do3_host) and len(raw.alignment_rises) == len(session.do3_host):
-        indexes = np.searchsorted(session.do3_host, session.p0_host)
-        indexes = np.clip(indexes, 0, max(0, len(session.do3_host) - 1))
-        previous = np.maximum(0, indexes - 1)
-        indexes = np.where(np.abs(session.do3_host[previous] - session.p0_host) <
-                           np.abs(session.do3_host[indexes] - session.p0_host), previous, indexes)
-        if len(np.unique(indexes)) == len(indexes) and np.all(np.abs(session.do3_host[indexes] - session.p0_host) <= .002):
-            return raw.alignment_rises[indexes].copy(), "P0 rewards mirrored on the alignment channel (NI edges)", ""
+    # This also handles P0 being a subset of a larger DO3 pulse sequence or
+    # WaveSurfer having extra leading/trailing alignment pulses.
+    if alignment.status == "automatic" and alignment.matched > 0:
+        ws_slice = raw.alignment_rises[alignment.first_ws_index : alignment.first_ws_index + alignment.matched]
+        do3_slice = session.do3_host[alignment.first_host_index : alignment.first_host_index + alignment.matched]
+        if len(ws_slice) == alignment.matched and len(do3_slice) == alignment.matched:
+            indexes = np.searchsorted(do3_slice, session.p0_host)
+            indexes = np.clip(indexes, 0, max(0, len(do3_slice) - 1))
+            previous = np.maximum(0, indexes - 1)
+            indexes = np.where(np.abs(do3_slice[previous] - session.p0_host) <
+                               np.abs(do3_slice[indexes] - session.p0_host), previous, indexes)
+            if len(np.unique(indexes)) == len(indexes) and np.all(np.abs(do3_slice[indexes] - session.p0_host) <= .002):
+                return ws_slice[indexes].copy(), "P0 rewards mirrored on the alignment channel (NI edges)", ""
     return alignment.to_ws(session.p0_host), "P0 rewards mapped from host timestamps", "Reward times use the session clock fit; direct mirrored NI edges were not identified."
 
 
@@ -155,9 +163,10 @@ def analyze_rewards(raw: RawRecording, session: SessionData, processed: Processe
                     cancel=None, progress=lambda _: None) -> RewardAnalysis:
     params.validate()
     checkpoint(cancel)
+    aligned_fp, eff_mode, baseline_desc, used_bleach = prepare_event_processed(processed, params.baseline_mode)
     onsets, source_label, message = reward_onsets(raw, session, alignment, params)
     onsets = np.sort(np.asarray(onsets, dtype=float))
-    relative = epoch_grid(params.pre_s, params.post_s, processed.output_hz,
+    relative = epoch_grid(params.pre_s, params.post_s, aligned_fp.output_hz,
                           len(onsets) * (2 if params.signal == "z" else 1), "Reward")
     piezo_time, piezo_voltage = piezo_samples(raw, session, alignment)
     intervals, dt, gap_limit = piezo_intervals(piezo_time)
@@ -170,8 +179,8 @@ def analyze_rewards(raw: RawRecording, session: SessionData, processed: Processe
         checkpoint(cancel)
         progress(f"Analyzing reward {number} / {len(onsets)}…")
         row = {"trial": number, "onset_s": float(onset), "first_lick_latency_s": None}
-        add_trial(processed, relative, params.pre_s, params.post_s, raw.duration, row, number, dff, z,
-                  params.baseline_mode)
+        add_trial(aligned_fp, relative, params.pre_s, params.post_s, raw.duration, row, number, dff, z,
+                  eff_mode)
         next_reward = onsets[number] if number < len(onsets) else np.inf
         hit, status = _first_lick(piezo_time, piezo_voltage, onset,
                                  onset + params.post_s, params.lick_threshold_v, next_reward,
@@ -193,7 +202,8 @@ def analyze_rewards(raw: RawRecording, session: SessionData, processed: Processe
     counts, _ = np.histogram(latencies, bins=edges)
     return RewardAnalysis(params, source_label, message, relative, average(*dff, len(relative)),
                           average(*z, len(relative)) if z is not None else None,
-                          trials, edges, counts, first_lick_times)
+                          trials, edges, counts, first_lick_times,
+                          sweep_bleach_detrend=used_bleach, baseline_method=baseline_desc)
 
 
 def apply_reward_qc(base: RewardAnalysis, annotations: dict[str, LickQCEdit] | None) -> RewardAnalysis:

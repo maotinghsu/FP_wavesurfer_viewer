@@ -9,6 +9,7 @@ from PySide6 import QtCore
 from fp_viewer.data import SessionData, SoundTrial, load_session
 from fp_viewer.gui import MainWindow
 from fp_viewer.processing import Processed
+from fp_viewer.settings import load_tone_settings
 from fp_viewer.sync import align, align_sound_sweep, manual_alignment
 from fp_viewer.tones import ToneParameters, analyze_tones
 from test_gui import wait_for
@@ -107,6 +108,85 @@ def test_tone_tab_loads_sound_csv_and_exports_groups(app, example, tmp_path, mon
         assert window.tone_panel.result.params.pre_s == .6
         window.session_box.setCurrentIndex(0)
         assert window.tone_panel.result is None
+    finally:
+        window.close()
+        wait_for(lambda: not window.isVisible())
+        window.deleteLater()
+        app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_tone_zscore_math_zero_variance_and_exports(app, example, tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="FP signal"):
+        ToneParameters(signal="bad").validate()
+
+    # Synthetic pre-tone z-scoring with heterogeneous offsets/gains and one flat-baseline trial.
+    rate, duration = 10., 60.
+    times = np.arange(int(duration * rate)) / rate
+    envelope = np.full(len(times), 100.)
+    onsets = np.array([10., 25., 40.])
+    shape = np.r_[np.tile([-1., 1., 1., -1.], 5), np.full(31, 3.)]
+    for onset, offset, gain in zip(onsets[:2], [4., 15.], [2., 5.]):
+        start = int((onset - 2) * rate)
+        envelope[start:start + len(shape)] = 100. + offset + gain * shape
+    raw = SimpleNamespace(alignment_rises=onsets, duration=duration)
+    session = SessionData(None, do3_host=onsets - 2., do3_fall_host=onsets + 3.)
+    session.sound_trials = [SoundTrial(i, 10, start - 2., start + 3., "completed") for i, start in enumerate(onsets, 1)]
+    processed = Processed(times, envelope, rate, .3)
+    alignment = align_sound_sweep(onsets, onsets - 2., duration)
+
+    res = analyze_tones(raw, session, processed, alignment, ToneParameters(pre_s=2., post_s=3., signal="z"))
+    assert res.groups[10].numbers == [1, 2, 3]
+    assert res.z_groups is not None
+    assert res.z_groups[10].numbers == [1, 2]
+    assert res.trials[2]["fp_status"] == "included"
+    assert res.trials[2]["z_status"] == "zero_baseline_variance"
+    baseline = res.z_groups[10].trials[:, res.time_s < 0]
+    assert np.allclose(baseline.mean(axis=1), 0, atol=1e-12)
+    assert np.allclose(baseline.std(axis=1, ddof=1), 1)
+    assert np.allclose(res.z_groups[10].mean[res.time_s >= 0], 3 / np.sqrt(20 / 19))
+    assert np.nanmax(np.abs(res.z_groups[10].sem)) < 1e-12
+    assert res.display_groups is res.z_groups
+
+    # Legacy settings fallback and GUI z-score selection + export.
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text('{"tone_analysis":{"pre_s":0.5,"post_s":0.5}}', encoding="utf-8")
+    assert load_tone_settings(settings_path) == ToneParameters(pre_s=0.5, post_s=0.5, signal="dff")
+
+    h5, folder, _, _ = example
+    (folder / "Trials.csv").write_text(
+        "sound_id,start_host_elapsed_s,sound_start_host_elapsed_s,sound_stop_host_elapsed_s,status\n"
+        "11,0,0,0.1,completed_no_infusion\n"
+        "10,1.5,2,2.1,completed_with_infusion\n"
+        "11,4,4,4.1,completed_no_infusion\n"
+        "10,6,6,6.1,completed_no_infusion\n"
+    )
+    monkeypatch.setattr("fp_viewer.gui.PROJECT_ROOT", tmp_path)
+    window = MainWindow(h5, settings_path=settings_path, auto_discover=False)
+    try:
+        window.show()
+        tp = window.tone_panel
+        tp.signal.setCurrentIndex(tp.signal.findData("z"))
+        window.scan()
+        wait_for(lambda: window.job is None)
+        window.apply()
+        wait_for(lambda: window.job is None)
+        assert tp.result is not None and tp.result.z_groups is not None
+        assert "FP z-score" in tp.plots[10].getAxis("left").labelText
+        assert "FP z-score" in tp.summary.text()
+        window.export()
+        wait_for(lambda: window.job is None)
+        export_dir, = (tmp_path / "exports").iterdir()
+        for sid in (10, 11):
+            assert (export_dir / f"tone_{sid}_average.csv").is_file()
+            assert (export_dir / f"tone_{sid}_average_z.csv").is_file()
+            assert (export_dir / f"tone_{sid}_fp_trials_z.csv").is_file()
+        with (export_dir / "tone_trials.csv").open(newline="", encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream))
+        assert all(row["z_status"] == "included" for row in rows)
+        meta = json.loads((export_dir / "metadata.json").read_text(encoding="utf-8"))["tone_analysis"]
+        assert meta["parameters"]["signal"] == "z"
+        assert meta["groups"]["10"]["included_z_trials"] == [2, 4]
+        assert load_tone_settings(settings_path).signal == "z"
     finally:
         window.close()
         wait_for(lambda: not window.isVisible())

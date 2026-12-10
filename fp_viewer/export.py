@@ -14,6 +14,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from . import __version__
 from .data import RawRecording, SessionData, piezo_samples
 from .epochs import BASELINE_METHOD, BASELINE_MODES, DFF_FORMULA, FIT_FIELDS, Z_FIELDS
+from .gonogo import GONOGO_CATEGORIES, GoNoGoAnalysis
 from .infusions import CONDITIONS, InfusionComparison, evaluate_infusion_f0
 from .infusion_bleach import BLEACH_MODEL_LABELS, InfusionBleachAnalysis, InfusionBleachComparison
 from .licks import LICK_GROUPS, LickAnalysis
@@ -39,13 +40,17 @@ def sample_piezo(result: Processed, session: SessionData, alignment: Alignment,
 
 
 def export_result(destination: Path, raw: RawRecording, session: SessionData,
-                  result: Processed, params: Parameters, alignment: Alignment,
+                  result: Processed | None, params: Parameters, alignment: Alignment,
                   cancel=None, progress=lambda _: None, reward: RewardAnalysis | None = None,
                   lick: LickAnalysis | None = None, green: Processed | None = None,
                   infusion: InfusionComparison | None = None, tone: ToneAnalysis | None = None,
                   infusion_bleach: InfusionBleachAnalysis | None = None,
-                  infusion_bleach_comparison: InfusionBleachComparison | None = None) -> Path:
+                  infusion_bleach_comparison: InfusionBleachComparison | None = None,
+                  gonogo: GoNoGoAnalysis | None = None) -> Path:
     checkpoint(cancel)
+    primary = result if result is not None else green
+    if primary is None:
+        raise ValueError("Cannot export without at least one processed FP channel.")
     destination = Path(destination).resolve()
     name = f"{raw.recording.path.stem}_{raw.sweep.name}_{datetime.now():%Y%m%d_%H%M%S_%f}"
     folder = destination / name
@@ -53,12 +58,12 @@ def export_result(destination: Path, raw: RawRecording, session: SessionData,
     # A marker makes interrupted exports visibly incomplete.
     marker = folder / "INCOMPLETE.txt"
     marker.write_text("Export did not finish. Completed exports contain metadata.json and no INCOMPLETE marker.\n", encoding="utf-8")
-    progress("Exporting processed samples…")
-    export_envelope(folder, raw, session, result, alignment, raw.unit, "red", cancel)
+    if result is not None:
+        progress("Exporting processed samples…")
+        export_envelope(folder, raw, session, result, alignment, raw.channel_unit("red"), "red", cancel)
     if green is not None:
         progress("Exporting green FP…")
-        export_envelope(folder, raw, session, green, alignment, raw.recording.units[params.green_channel - 1],
-                        "green", cancel)
+        export_envelope(folder, raw, session, green, alignment, raw.channel_unit("green"), "green", cancel)
     if reward is not None:
         progress("Exporting reward average and first-lick analysis…")
         export_rewards(folder, reward, cancel)
@@ -77,19 +82,44 @@ def export_result(destination: Path, raw: RawRecording, session: SessionData,
     if infusion_bleach_comparison is not None:
         progress("Exporting infusion bleaching comparison…")
         export_infusion_bleach_comparison(folder, infusion_bleach_comparison, cancel)
+    if gonogo is not None:
+        progress("Exporting Go/NoGo behavioral FP analysis…")
+        export_gonogo(folder, gonogo, cancel)
     checkpoint(cancel)
+
+    def _channel_meta(color: str, proc: Processed | None, csv_file: str) -> dict | None:
+        if proc is None:
+            return None
+        pos = params.green_channel if color == "green" else params.fp_channel
+        item = {
+            "channel": pos,
+            "mode": params.processing_mode,
+            "units": raw.channel_unit(color),
+            "csv": csv_file,
+        }
+        if proc.ttl_info is not None:
+            item["ttl_source"] = proc.ttl_info.timing_source
+            item["ttl_channel"] = (
+                proc.ttl_info.ttl_channel if proc.ttl_info.timing_source == "external_ttl" else None
+            )
+            item["ttl_diagnostics"] = proc.ttl_info.metadata()
+        else:
+            item["carrier_hz"] = params.green_carrier_hz if color == "green" else params.carrier_hz
+        item["sweep_bleach"] = proc.sweep_bleach.metadata() if proc.sweep_bleach is not None else None
+        return item
+
     metadata = {
         "viewer_version": __version__, "created_at": datetime.now().astimezone().isoformat(),
         "source_h5": str(raw.recording.path), "source_session": str(session.path) if session.path else None,
         "sweep": raw.sweep.name, "sweep_timestamp_in_run_s": raw.sweep.timestamp,
         "time_origin": "First recorded sample of selected WaveSurfer sweep = 0 seconds",
-        "acquisition_rate_hz": raw.recording.fs, "actual_output_rate_hz": result.output_hz,
+        "processing_mode": params.processing_mode,
+        "acquisition_rate_hz": raw.recording.fs, "actual_output_rate_hz": primary.output_hz,
         "duration_s": raw.duration, "parameters": asdict(params),
         "fp_units": raw.unit, "channel_names": raw.recording.names,
         "fp_channels": {
-            "red": {"channel": params.fp_channel, "carrier_hz": params.carrier_hz, "units": raw.unit, "csv": "processed.csv"},
-            "green": {"channel": params.green_channel, "carrier_hz": params.green_carrier_hz,
-                      "units": raw.recording.units[params.green_channel - 1], "csv": "processed_green.csv"} if green is not None else None,
+            "red": _channel_meta("red", result, "processed.csv"),
+            "green": _channel_meta("green", green, "processed_green.csv"),
         },
         "piezo_source": (f"WaveSurfer header channel {params.piezo_channel}; scaled to volts; native acquisition clock"
                          if raw.piezo_voltage is not None else "Harp PiezoTrace.csv; mapped session clock"),
@@ -97,7 +127,7 @@ def export_result(destination: Path, raw: RawRecording, session: SessionData,
         "alignment": alignment.metadata(), "alignment_rises_s": raw.alignment_rises.tolist(),
         "syringe_intervals_s": raw.syringe_intervals.tolist(),
         "warnings": raw.warnings + session.warnings,
-        "filter_edge_margin_s": result.edge_margin_s,
+        "filter_edge_margin_s": primary.edge_margin_s,
         "event_baseline_method": BASELINE_METHOD,
         "event_dff_formula": DFF_FORMULA,
         "synchronization_limitations": "DO3 times are host commands; video times are host frame receipt times. Harp elapsed clock has additional uncertainty. This is preview synchronization, not measured exposure timing.",
@@ -108,6 +138,7 @@ def export_result(destination: Path, raw: RawRecording, session: SessionData,
         "infusion_bleach_analysis": infusion_bleach.metadata() if infusion_bleach is not None else None,
         "infusion_bleach_comparison": (infusion_bleach_comparison.metadata()
                                        if infusion_bleach_comparison is not None else None),
+        "gonogo_analysis": gonogo.metadata() if gonogo is not None else None,
     }
     (folder / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False), encoding="utf-8")
     marker.unlink()
@@ -130,14 +161,30 @@ def export_envelope(folder, raw, session, result, alignment, units, color, cance
     piezo = sample_piezo(result, session, alignment, raw)
     csv_name, png_name, pen = (("processed.csv", "preview.png", "#2876b7") if color == "red" else
                                ("processed_green.csv", "green_preview.png", "#238d53"))
-    np.savetxt(folder / csv_name, np.column_stack((times, result.envelope, syringe, piezo, filter_edge)),
-               delimiter=",", header="time_s,envelope,syringe_high,piezo_v,filter_edge", comments="", fmt="%.10g")
+    if result.ttl_info is not None:
+        raw_on = result.raw_on if result.raw_on is not None else result.envelope
+        dark_mean = result.dark_mean if result.dark_mean is not None else np.full(len(times), np.nan)
+        dark_sd = result.dark_sd if result.dark_sd is not None else np.full(len(times), np.nan)
+        np.savetxt(
+            folder / csv_name,
+            np.column_stack((times, result.envelope, raw_on, dark_mean, dark_sd, syringe, piezo, filter_edge)),
+            delimiter=",",
+            header="time_s,envelope,raw_on,dark_mean,dark_sd,syringe_high,piezo_v,filter_edge",
+            comments="",
+            fmt="%.10g",
+        )
+    else:
+        np.savetxt(folder / csv_name, np.column_stack((times, result.envelope, syringe, piezo, filter_edge)),
+                   delimiter=",", header="time_s,envelope,syringe_high,piezo_v,filter_edge", comments="", fmt="%.10g")
     checkpoint(cancel)
     figure = Figure(figsize=(12, 7), layout="constrained")
     FigureCanvasAgg(figure)
     fp, voltage = figure.subplots(2, 1, sharex=True)
-    fp.plot(times, result.envelope, lw=.7, color=pen)
-    fp.set_ylabel(f"Envelope ({units})")
+    fp.plot(times, result.envelope, lw=.7, color=pen, label="FP" if result.sweep_bleach is not None else None)
+    if result.sweep_bleach is not None:
+        fp.plot(times, result.sweep_bleach.bleach_curve, lw=1.1, ls="--", color="#d97706", label="Exp bleach fit")
+        fp.legend(loc="best")
+    fp.set_ylabel(f"FP ({units})" if result.ttl_info is not None else f"Envelope ({units})")
     voltage.plot(times, piezo, lw=.6, color="#666666")
     voltage.set_ylabel("Piezo (V)")
     voltage.set_xlabel("Seconds from first sample of selected WaveSurfer sweep")
@@ -150,10 +197,23 @@ def export_envelope(folder, raw, session, result, alignment, units, color, cance
         low, high = float(np.min(interior)), float(np.max(interior))
         pad = max((high - low) * .15, abs(high) * .001, 1e-6)
         fp.set_ylim(low - pad, high + pad)
-    fp.axvspan(0, margin, color="#d74646", alpha=.15)
-    fp.axvspan(raw.duration - margin, raw.duration, color="#d74646", alpha=.15)
-    figure.suptitle(f"{color.capitalize()} FP · {raw.recording.path.name} · {raw.sweep.name}\n"
-                    f"Alignment: {alignment.status} · Orange: syringe · Red: filter edges")
+    if margin > 0:
+        fp.axvspan(0, margin, color="#d74646", alpha=.15)
+        fp.axvspan(raw.duration - margin, raw.duration, color="#d74646", alpha=.15)
+    if result.ttl_info is not None:
+        ti = result.ttl_info
+        rate_str = f"{ti.median_pulse_rate_hz:.3g} Hz" if np.isfinite(ti.median_pulse_rate_hz) else "n/a"
+        dark_str = (f"Dark {ti.dark_mean:.4g} ± {ti.dark_sample_sd:.3g}"
+                    if np.isfinite(ti.dark_mean) else "Dark n/a")
+        sub_label = "subtracted" if ti.dark_subtracted else "unsubtracted"
+        figure.suptitle(
+            f"{color.capitalize()} Interleaved TTL FP · {raw.recording.path.name} · {raw.sweep.name}\n"
+            f"{rate_str} (skip {ti.skip_ms:g} ms, avg {ti.avg_ms:g} ms) · {dark_str} ({sub_label}) · "
+            f"Alignment: {alignment.status}"
+        )
+    else:
+        figure.suptitle(f"{color.capitalize()} FP · {raw.recording.path.name} · {raw.sweep.name}\n"
+                        f"Alignment: {alignment.status} · Orange: syringe · Red: filter edges")
     figure.savefig(folder / png_name, dpi=150)
     figure.clear()
 
@@ -184,24 +244,32 @@ def export_tones(folder: Path, result: ToneAnalysis, cancel=None):
     with (folder / "tone_trials.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=["trial", "sound_id", "frequency", "trial_status",
                                 "sound_start_host_s", "sound_stop_host_s", "onset_s", "timing_source",
-                                "fp_status", *FIT_FIELDS])
+                                "fp_status", *FIT_FIELDS, *Z_FIELDS],
+                                extrasaction="ignore")
         writer.writeheader()
         writer.writerows(result.trials)
+    use_z = result.z_groups is not None
+    metric_label = "FP z-score" if use_z else "ΔF/F₀ (%)"
     figure = Figure(figsize=(9, 6), layout="constrained")
     FigureCanvasAgg(figure)
     axes = figure.subplots(2, 1, sharex=True, sharey=True)
     for axis, (sid, label, color) in zip(axes, TONE_GROUPS):
         group = result.groups[sid]
         export_event_metric(folder, f"tone_{sid}", result.time_s, group, "dff_percent", "trial", cancel)
-        plot_average(axis, result.time_s, group, color)
+        if use_z:
+            export_event_metric(folder, f"tone_{sid}", result.time_s, result.z_groups[sid], "z", "trial", cancel)
+        display_group = result.display_groups[sid]
+        plot_average(axis, result.time_s, display_group, color)
         axis.axvspan(0, TONE_DURATION_S, color="#8c95a3", alpha=.16)
-        axis.set_title(f"{label} · Sound ID {sid} · {len(group.numbers)} trials included")
-        axis.set_ylabel("ΔF/F₀ (%)")
+        axis.set_title(f"{label} · Sound ID {sid} · {len(display_group.numbers)} trials included")
+        axis.set_ylabel(metric_label)
         axis.grid(alpha=.2)
-        if not group.numbers:
+        if not display_group.numbers:
             axis.text(.5, .5, "No eligible tone trials", ha="center", transform=axis.transAxes)
     axes[-1].set(xlabel="Time from tone onset (s)", xlim=(-result.params.pre_s, result.params.post_s))
-    figure.suptitle(f"{result.params.fp_color.capitalize()} FP mean ± SEM · 5 s tone playback shaded")
+    bleach_text = "Whole-sweep exp bleach detrend + pre-event mean" if result.sweep_bleach_detrend else ""
+    title_top = f"{result.params.fp_color.capitalize()} {metric_label} mean ± SEM · 5 s tone playback shaded"
+    figure.suptitle(f"{title_top}\n{bleach_text}" if bleach_text else title_top)
     checkpoint(cancel)
     figure.savefig(folder / "tone_summary.png", dpi=150)
     figure.clear()
@@ -253,7 +321,11 @@ def export_rewards(folder: Path, result: RewardAnalysis, cancel=None):
         axis.axvline(0, color="#a64a40", ls="--", lw=1)
         axis.grid(alpha=.18)
         axis.set_xlim(-result.params.pre_s, result.params.post_s)
-    baseline_label = dict((key, label) for key, label, _ in BASELINE_MODES).get(result.params.baseline_mode, "Linear fit")
+    baseline_label = (
+        "Whole-sweep exp bleach detrend + pre-event mean"
+        if result.sweep_bleach_detrend
+        else dict((key, label) for key, label, _ in BASELINE_MODES).get(result.params.baseline_mode, "Linear fit")
+    )
     figure.suptitle(f"{result.source_label}\n{baseline_label} F₀ from −{result.params.pre_s:g} s to onset", fontsize=11)
     figure.savefig(folder / "reward_summary.png", dpi=150)
     figure.clear()
@@ -284,7 +356,7 @@ def export_licks(folder: Path, result: LickAnalysis, cancel=None):
     axes[-1].set_xlabel("Time from lick (s)")
     axes[-1].set_xlim(-result.params.pre_s, result.params.post_s)
     p = result.reward_params
-    metric = "FP z-score" if p.signal == "z" else "ΔF/F₀ (%)"
+    metric = "FP z-score" if result.params.signal == "z" else "ΔF/F₀ (%)"
     figure.suptitle(f"Lick-aligned mean {p.fp_color} {metric} ± SEM · piezo ≥ {p.lick_threshold_v:g} V")
     with (folder / "lick_events.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(
@@ -578,4 +650,117 @@ def export_infusion_bleach_comparison(folder: Path, result: InfusionBleachCompar
     figure.suptitle("\n".join([title_top, *summary_parts]), fontsize=9.5)
     checkpoint(cancel)
     figure.savefig(folder / "infusion_bleach_comparison_summary.png", dpi=150)
+    figure.clear()
+
+
+def export_gonogo(folder: Path, result: GoNoGoAnalysis, cancel=None):
+    checkpoint(cancel)
+    with (folder / "gonogo_trials.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=[
+                "trial", "trial_type", "is_catch", "response", "category",
+                "reaction_time_s", "stimulus_host_s", "response_host_s",
+                "anchor_type", "onset_s", "fp_status", *FIT_FIELDS, *Z_FIELDS,
+            ],
+            extrasaction="ignore",
+        )
+        writer.writeheader()
+        writer.writerows(result.trials)
+
+    with (folder / "gonogo_reward_deliveries.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=["event", "onset_s", "first_lick_latency_s", "lick_status", "fp_status", *FIT_FIELDS, *Z_FIELDS],
+            extrasaction="ignore",
+        )
+        writer.writeheader()
+        writer.writerows(result.reward_events)
+
+    with (folder / "gonogo_random_rewards.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=[
+                "event", "manual_reward_host_s", "manual_reward_onset_s", "onset_s",
+                "first_lick_latency_s", "lick_status", "fp_status", *FIT_FIELDS, *Z_FIELDS,
+            ],
+            extrasaction="ignore",
+        )
+        writer.writeheader()
+        writer.writerows(result.random_reward_events)
+
+    with (folder / "gonogo_voluntary_licks.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=["event", "onset_s", "fp_status", *FIT_FIELDS, *Z_FIELDS],
+            extrasaction="ignore",
+        )
+        writer.writeheader()
+        writer.writerows(result.voluntary_events)
+
+    use_z = result.params.signal == "z"
+    metric_label = "FP z-score" if use_z else "ΔF/F₀ (%)"
+    for key, _, _ in GONOGO_CATEGORIES:
+        group = result.groups[key]
+        export_event_metric(folder, f"gonogo_{key.lower()}", result.time_s, group.dff, "dff_percent", "event", cancel)
+        if use_z and group.z is not None:
+            export_event_metric(folder, f"gonogo_{key.lower()}", result.time_s, group.z, "z", "event", cancel)
+
+    figure = Figure(figsize=(13.5, 9.0), layout="constrained")
+    FigureCanvasAgg(figure)
+    gs = figure.add_gridspec(3, 4, height_ratios=[1.35, 1.0, 1.0])
+    ax_overlay = figure.add_subplot(gs[0, :])
+    ax_overlay.axvline(0.0, color="#526778", ls="--", lw=1.0)
+    ax_overlay.grid(alpha=0.2)
+    any_included = False
+    for key, label, color in GONOGO_CATEGORIES:
+        group = result.groups[key]
+        disp = group.display
+        if disp.numbers:
+            any_included = True
+            plot_average(ax_overlay, result.time_s, disp, color, label=f"{label} (n={len(disp.numbers)})")
+    if any_included:
+        ax_overlay.legend(loc="upper right", ncol=4, fontsize=8.5)
+    else:
+        ax_overlay.text(0.5, 0.5, "No eligible Go/NoGo events", ha="center", va="center", transform=ax_overlay.transAxes)
+    ax_overlay.set_xlim(-result.params.pre_s, result.params.post_s)
+    ax_overlay.set_ylabel(metric_label)
+    ax_overlay.set_title("Overlay of behavioral categories (Mean ± SEM)")
+
+    sub_axes = []
+    for idx, (key, label, color) in enumerate(GONOGO_CATEGORIES):
+        row = 1 + idx // 4
+        col = idx % 4
+        axis = figure.add_subplot(gs[row, col], sharex=ax_overlay, sharey=sub_axes[0] if sub_axes else None)
+        sub_axes.append(axis)
+        group = result.groups[key]
+        disp = group.display
+        axis.axvline(0.0, color="#526778", ls="--", lw=0.9)
+        axis.grid(alpha=0.2)
+        if disp.numbers:
+            plot_average(axis, result.time_s, disp, color)
+        else:
+            axis.text(0.5, 0.5, "n = 0", ha="center", va="center", transform=axis.transAxes, fontsize=8.5)
+        axis.set_title(f"{label} (n={len(disp.numbers)}/{group.detected})", fontsize=9)
+        if row == 2 or (row == 1 and col == 3):
+            axis.set_xlabel("Time (s)", fontsize=8.5)
+        if col == 0:
+            axis.set_ylabel(metric_label)
+        else:
+            axis.tick_params(labelleft=False)
+
+    bsum = result.behavior_summary
+    hr = f"{bsum['hit_rate_pct']:.1f}%" if bsum["hit_rate_pct"] is not None else "n/a"
+    far = f"{bsum['false_alarm_rate_pct']:.1f}%" if bsum["false_alarm_rate_pct"] is not None else "n/a"
+    dp = f"{bsum['d_prime']:.2f}" if bsum["d_prime"] is not None else "n/a"
+    bleach_note = " · Whole-sweep exp bleach detrend" if result.sweep_bleach_detrend else ""
+    figure.suptitle(
+        f"{result.params.fp_color.capitalize()} {metric_label} · Go/NoGo Behavioral Alignment "
+        f"(Trials: tone · Reward: Harp TTL + piezo ≥ {result.params.lick_threshold_v:g} V · Random: 1st lick post-manual){bleach_note}\n"
+        f"Trials: {bsum['n_total']} · Hit {bsum['hits']} ({hr}) · Miss {bsum['misses']} · "
+        f"FA {bsum['false_alarms']} ({far}) · CR {bsum['correct_rejections']} · d' {dp}",
+        fontsize=10,
+    )
+    checkpoint(cancel)
+    figure.savefig(folder / "gonogo_summary.png", dpi=150)
     figure.clear()

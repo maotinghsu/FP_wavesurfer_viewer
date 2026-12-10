@@ -1,5 +1,5 @@
 """Event-relative fluorescence and pre-event bleaching fits."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.optimize import least_squares, nnls
@@ -10,6 +10,10 @@ MAX_TRIAL_SAMPLES = 20_000_000
 FIT_FIELDS = ("f0_at_onset", "f0_slope_per_s", "fit_rmse", "fit_samples")
 Z_FIELDS = ("z_status", "baseline_mean", "baseline_sd")
 BASELINE_METHOD = "Ordinary least squares on saved demodulated samples in [onset - pre_s, onset)"
+SWEEP_BLEACH_EVENT_METHOD = (
+    "Whole-sweep double-exponential bleach detrending (F_corr(t) = F(t) * F_bleach(t0) / F_bleach(t)) "
+    "followed by constant pre-event mean F0 in [onset - pre_s, onset)"
+)
 BASELINE_MODES = (
     ("linear", "Linear fit", BASELINE_METHOD),
     ("mean", "Constant pre-event mean",
@@ -351,3 +355,104 @@ def fit_double_exp_offset(u: np.ndarray, y: np.ndarray, dt: float,
     ss_tot = float(np.sum((y - np.mean(y)) ** 2))
     r2 = float(1.0 - best_sse / ss_tot) if ss_tot > 1e-24 else np.nan
     return params_dict, rmse, r2, best_success, best_msg
+
+
+def _json_float(value) -> float | None:
+    if value is None:
+        return None
+    val = float(value)
+    return val if np.isfinite(val) else None
+
+
+@dataclass(frozen=True)
+class SweepBleachDetrend:
+    fit_start_s: float
+    fit_end_s: float
+    fit_samples: int
+    fit_params: dict[str, float]
+    fit_rmse: float
+    fit_r2: float
+    fit_converged: bool
+    fit_message: str
+    reference_f0: float
+    bleach_curve: np.ndarray
+    detrended_envelope: np.ndarray
+
+    def metadata(self) -> dict:
+        return {
+            "model": "exp2_offset",
+            "formula": "F_corr(t) = F(t) * F_bleach(t0) / F_bleach(t)",
+            "fit_start_s": _json_float(self.fit_start_s),
+            "fit_end_s": _json_float(self.fit_end_s),
+            "fit_samples": int(self.fit_samples),
+            "fit_params": {k: _json_float(v) for k, v in self.fit_params.items()},
+            "fit_rmse": _json_float(self.fit_rmse),
+            "fit_r2": _json_float(self.fit_r2),
+            "fit_converged": bool(self.fit_converged),
+            "fit_message": self.fit_message,
+            "reference_f0": _json_float(self.reference_f0),
+        }
+
+
+def fit_sweep_bleach_detrend(
+    processed: Processed,
+    duration_s: float,
+    cancel=None,
+    progress=lambda _: None,
+) -> SweepBleachDetrend | None:
+    """Fit a whole-sweep non-increasing double-exponential + offset curve and detrend multiplicatively."""
+    checkpoint(cancel)
+    times = np.asarray(processed.time_s, dtype=float)
+    envelope = np.asarray(processed.envelope, dtype=float)
+    if len(times) < 10 or len(times) != len(envelope):
+        return None
+    margin = float(processed.edge_margin_s)
+    valid = (times >= margin) & (times <= float(duration_s) - margin) & np.isfinite(envelope)
+    if np.count_nonzero(valid) < 10:
+        return None
+    fit_times = times[valid]
+    y = envelope[valid]
+    if float(np.mean(y)) <= 0.0:
+        return None
+
+    t0 = float(fit_times[0])
+    u = fit_times - t0
+    dt = 1.0 / max(float(processed.output_hz), 1e-6)
+    progress("Fitting whole-sweep exponential bleach curve…")
+    fit_params, rmse, r2, converged, message = fit_double_exp_offset(u, y, dt, cancel)
+    checkpoint(cancel)
+
+    bleach_curve = evaluate_double_exp_offset(fit_params, np.maximum(times, t0), t0)
+    reference_f0 = float(bleach_curve[valid][0])
+    epsilon = max(1e-12, float(np.median(np.abs(y))) * 1e-6)
+    if not np.all(np.isfinite(bleach_curve)) or float(np.min(bleach_curve)) <= epsilon or reference_f0 <= epsilon:
+        return None
+
+    detrended = envelope * (reference_f0 / bleach_curve)
+    if not np.all(np.isfinite(detrended[valid])):
+        return None
+    return SweepBleachDetrend(
+        fit_start_s=float(fit_times[0]),
+        fit_end_s=float(fit_times[-1]),
+        fit_samples=int(len(fit_times)),
+        fit_params=fit_params,
+        fit_rmse=float(rmse),
+        fit_r2=float(r2),
+        fit_converged=bool(converged),
+        fit_message=str(message),
+        reference_f0=reference_f0,
+        bleach_curve=bleach_curve,
+        detrended_envelope=detrended,
+    )
+
+
+def prepare_event_processed(processed: Processed, baseline_mode: str) -> tuple[Processed, str, str, bool]:
+    """Return event-alignment Processed, effective baseline_mode, description, and bleach-detrend flag."""
+    if processed.sweep_bleach is not None:
+        return (
+            replace(processed, envelope=processed.sweep_bleach.detrended_envelope),
+            "mean",
+            SWEEP_BLEACH_EVENT_METHOD,
+            True,
+        )
+    return processed, baseline_mode, BASELINE_DESCRIPTIONS[baseline_mode], False

@@ -621,7 +621,7 @@ def test_infusion_comparison_bleach_export_and_isolated_multi_mode(app, example,
     try:
         window.show()
         assert not hasattr(window, "infusion_panel")
-        assert window.plot_tabs.count() == 6
+        assert window.plot_tabs.count() == 7
         assert window.plot_tabs.tabText(5) == "Infusion bleaching"
         assert window.mode_stack.indexOf(window.infusion_multi_panel) == 1
         assert [(p.stat().st_size, p.stat().st_mtime_ns) for p in (drug_h5, sham_h5)] == before_stamps

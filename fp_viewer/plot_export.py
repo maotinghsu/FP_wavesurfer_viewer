@@ -858,6 +858,8 @@ def _mpl_window_close_event(self, ev):
     mpl_mod = sys.modules["pyqtgraph.exporters.Matplotlib"]
     if self in mpl_mod.MatplotlibExporter.windows:
         mpl_mod.MatplotlibExporter.windows.remove(self)
+    with contextlib.suppress(Exception):
+        self.getFigure().clear()
     self.deleteLater()
 
 

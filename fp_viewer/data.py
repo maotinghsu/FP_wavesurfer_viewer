@@ -11,7 +11,7 @@ from typing import Callable
 import h5py
 import numpy as np
 
-from .processing import Parameters, checkpoint, pulse_intervals
+from .processing import Parameters, checkpoint, pulse_intervals, uses_ao_schedule
 
 VIDEO_EXTENSIONS = (".avi", ".mp4")
 
@@ -38,6 +38,7 @@ class Recording:
     active: list[int]
     clock: datetime | None
     sweeps: list[Sweep]
+    interleave_schedule: dict | None = None
 
     def bounds(self) -> tuple[datetime, datetime] | None:
         if self.clock is None or not self.sweeps:
@@ -64,7 +65,7 @@ class Discovery:
 class RawRecording:
     recording: Recording
     sweep: Sweep
-    fp: np.ndarray
+    fp: np.ndarray | None
     alignment_intervals: np.ndarray
     alignment_rises: np.ndarray
     syringe_intervals: np.ndarray
@@ -73,14 +74,24 @@ class RawRecording:
     green_fp: np.ndarray | None = None
     piezo_voltage: np.ndarray | None = None
     piezo_time_s: np.ndarray | None = None
+    red_ttl: np.ndarray | None = None
+    green_ttl: np.ndarray | None = None
 
     @property
     def duration(self) -> float:
         return self.sweep.samples / self.recording.fs
 
+    def channel_unit(self, color: str) -> str:
+        pos = self.params.green_channel if color == "green" else self.params.fp_channel
+        if 0 <= pos - 1 < len(self.recording.units):
+            return self.recording.units[pos - 1]
+        return ""
+
     @property
     def unit(self) -> str:
-        return self.recording.units[self.params.fp_channel - 1]
+        if self.params.red_enabled or not self.params.green_enabled:
+            return self.channel_unit("red")
+        return self.channel_unit("green")
 
 
 @dataclass
@@ -100,6 +111,21 @@ class SoundTrial:
     status: str
 
 
+@dataclass(frozen=True)
+class GoNoGoTrial:
+    number: int
+    trial_type: str
+    is_catch: bool
+    response: str
+    reaction_time_s: float | None
+    iti_s: float | None
+    penalty_s: float | None
+    stimulus_host_s: float | None
+    response_host_s: float | None
+    trial_start_host_s: float | None
+    trial_end_host_s: float | None
+
+
 @dataclass
 class SessionData:
     path: Path | None
@@ -112,6 +138,9 @@ class SessionData:
     p0_log_present: bool = False
     sound_trials: list[SoundTrial] = field(default_factory=list)
     do3_fall_host: np.ndarray = field(default_factory=lambda: np.empty(0))
+    gonogo_trials: list[GoNoGoTrial] = field(default_factory=list)
+    manual_reward_host: np.ndarray = field(default_factory=lambda: np.empty(0))
+    duration_s: float | None = None
 
 
 def inspect_h5(path: Path) -> Recording:
@@ -150,7 +179,60 @@ def inspect_h5(path: Path) -> Recording:
                 clock = datetime(*map(int, parts[:5]), 0) + timedelta(seconds=float(parts[5]))
             except (ValueError, TypeError, OverflowError):
                 pass
-        return Recording(path, fs, names, units, active, clock, sweeps)
+        schedule = _inspect_stimulus_schedule(h)
+        return Recording(path, fs, names, units, active, clock, sweeps, schedule)
+
+
+def _inspect_stimulus_schedule(h) -> dict | None:
+    """Read WaveSurfer AO SquarePulseTrain interleave timing when present."""
+    try:
+        if "IsStimulationEnabled" not in h or not bool(np.asarray(h["IsStimulationEnabled"]).ravel()[0]):
+            return None
+        if "StimulationUsesAcquisitionTrigger" in h and not bool(np.asarray(h["StimulationUsesAcquisitionTrigger"]).ravel()[0]):
+            return None
+        lib = h.get("StimulusLibrary")
+        if lib is None or "Maps" not in lib or "Stimuli" not in lib:
+            return None
+        cls_name = strings(lib["SelectedOutputableClassName"])[0] if "SelectedOutputableClassName" in lib else ""
+        if "StimulusMap" not in cls_name or "SelectedOutputableIndex" not in lib:
+            return None
+        map_idx = int(np.asarray(lib["SelectedOutputableIndex"]).ravel()[0])
+        m = lib["Maps"].get(f"element{map_idx}")
+        if m is None or "ChannelName" not in m or "IndexOfEachStimulusInLibrary" not in m:
+            return None
+        ch_names = strings(m["ChannelName"])
+        idx_group = m["IndexOfEachStimulusInLibrary"]
+        result: dict = {}
+        if "Name" in m:
+            result["map_name"] = strings(m["Name"])[0]
+        for i, ch_name in enumerate(ch_names, 1):
+            el = idx_group.get(f"element{i}")
+            if el is None:
+                continue
+            stim_idx = int(np.asarray(el).ravel()[0])
+            stim = lib["Stimuli"].get(f"element{stim_idx}")
+            if stim is None:
+                continue
+            dlg = stim["Delegate"] if "Delegate" in stim else stim
+            type_str = strings(dlg["TypeString"])[0] if "TypeString" in dlg else ""
+            if type_str != "SquarePulseTrain":
+                continue
+            period_s = float(strings(dlg["Period"])[0])
+            pulse_s = float(strings(dlg["PulseDuration"])[0])
+            delay_s = float(strings(dlg["Delay"])[0]) if "Delay" in dlg else 0.0
+            if not (np.isfinite(period_s) and np.isfinite(pulse_s) and np.isfinite(delay_s)) or period_s <= 0 or pulse_s <= 0:
+                continue
+            lower = ch_name.lower()
+            color = "green" if "green" in lower else ("red" if "red" in lower else None)
+            if color is not None:
+                result[color] = {
+                    "period_ms": period_s * 1000.0,
+                    "pulse_ms": pulse_s * 1000.0,
+                    "delay_ms": delay_s * 1000.0,
+                }
+        return result if ("green" in result or "red" in result) else None
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None
 
 
 def inspect_session(path: Path) -> Session:
@@ -165,11 +247,12 @@ def inspect_session(path: Path) -> Session:
 
 
 def session_search_roots(scan_root: Path) -> list[Path]:
-    """Search local sessions plus the corresponding TwoCamera Videos subtree.
+    """Search local sessions plus the corresponding TwoCamera Videos/Go_NoGo/Aud_response subtrees.
 
-    The rig saves Data/Wavesurfer/<subject> and Data/Videos/<subject>
-    separately. Keep the subject-relative scope instead of searching the whole
-    drive or deriving a subject ID from a potentially stale H5 filename.
+    The rig saves Data/Wavesurfer/<subject>, Data/Videos/<subject>,
+    Data/Go_NoGo/<experimenter>/<experiment>, and Data/Aud_response/...
+    separately. Keep the subject-relative scope for Videos instead of searching
+    the whole drive, and include sibling Go_NoGo / Aud_response roots when present.
     """
     scan_root = scan_root.resolve()
     roots = [scan_root]
@@ -178,10 +261,15 @@ def session_search_roots(scan_root: Path) -> list[Path]:
             continue
         relative = scan_root.relative_to(ancestor)
         for sibling in ancestor.parent.iterdir():
-            if sibling.name.casefold() == "videos" and sibling.is_dir():
+            if not sibling.is_dir():
+                continue
+            folded = sibling.name.casefold()
+            if folded == "videos":
                 counterpart = sibling / relative
                 if counterpart.is_dir() and counterpart not in roots:
                     roots.append(counterpart)
+            elif folded in ("go_nogo", "go_nogo_task", "aud_response") and sibling not in roots:
+                roots.append(sibling)
         break
     return roots
 
@@ -203,7 +291,8 @@ def discover(root: Path, cancel=None, progress=lambda _: None) -> Discovery:
     folders = set()
     for session_root in session_search_roots(scan_root):
         progress(f"Finding TwoCamera sessions in {session_root}…")
-        for pattern in ("recording_summary.json", "recording_settings.json", "DO3Pulses.csv", "VideoTimestamps_cam*.csv"):
+        for pattern in ("recording_summary.json", "recording_settings.json", "DO3Pulses.csv",
+                        "PiezoTrace.csv", "VideoTimestamps_cam*.csv"):
             checkpoint(cancel)
             folders.update(p.parent for p in session_root.rglob(pattern))
     sessions = [inspect_session(p) for p in sorted(folders)]
@@ -263,22 +352,29 @@ def load_recording(recording: Recording, sweep_name: str, params: Parameters,
     sweep = next(s for s in recording.sweeps if s.name == sweep_name)
     intervals = []
     warnings = []
+    fp = green = red_ttl = green_ttl = piezo = piezo_time = None
     with h5py.File(recording.path, "r") as f:
-        checkpoint(cancel)
-        progress("Reading and scaling FP channel…")
-        fp = _channel(f, recording, sweep, params.fp_channel)
+        if params.red_enabled:
+            checkpoint(cancel)
+            progress("Reading and scaling red FP channel…")
+            fp = _channel(f, recording, sweep, params.fp_channel)
         for label, position in (("alignment", params.alignment_channel), ("syringe", params.syringe_channel)):
             checkpoint(cancel)
             progress(f"Detecting {label} pulses at {recording.fs:g} Hz…")
             intervals.append(_read_pulses(f, recording, sweep, position, params.pulse_threshold_v, label, warnings))
-    rises = intervals[0][:, 0]
-    rises = rises[rises > 0]  # Boundary-high samples are not measured rising edges.
-    green = piezo = piezo_time = None
-    with h5py.File(recording.path, "r") as f:
         if params.green_enabled:
             checkpoint(cancel)
             progress("Reading and scaling green FP…")
             green = _channel(f, recording, sweep, params.green_channel)
+        if params.processing_mode == "interleaved_ttl":
+            if params.red_enabled and not uses_ao_schedule(params.fp_channel, params.red_ttl_channel):
+                checkpoint(cancel)
+                progress("Reading red LED TTL channel…")
+                red_ttl = _channel(f, recording, sweep, params.red_ttl_channel)
+            if params.green_enabled and not uses_ao_schedule(params.green_channel, params.green_ttl_channel):
+                checkpoint(cancel)
+                progress("Reading green LED TTL channel…")
+                green_ttl = _channel(f, recording, sweep, params.green_ttl_channel)
         if params.piezo_channel:
             checkpoint(cancel)
             progress("Reading native WaveSurfer piezo…")
@@ -289,8 +385,10 @@ def load_recording(recording: Recording, sweep_name: str, params: Parameters,
                 raise ValueError("The mapped piezo channel must have voltage units: V, mV or µV.")
             piezo *= voltage_scales[unit]
             piezo_time = np.arange(len(piezo)) / recording.fs
+    rises = intervals[0][:, 0]
+    rises = rises[rises > 0]  # Boundary-high samples are not measured rising edges.
     return RawRecording(recording, sweep, fp, intervals[0], rises, intervals[1], params, warnings,
-                        green, piezo, piezo_time)
+                        green, piezo, piezo_time, red_ttl, green_ttl)
 
 
 def _read_pulses(f, recording, sweep, position, threshold, label, warnings):
@@ -312,6 +410,26 @@ def read_infusion_channels(recording, sweep, fp_position, syringe_position, thre
         checkpoint(cancel)
         intervals = _read_pulses(f, recording, sweep, syringe_position, threshold, "syringe", warnings)
     return fp, intervals, warnings
+
+
+def read_infusion_ttl_channels(recording, sweep, fp_position, ttl_position, syringe_position,
+                               threshold, other_ttl_position=None, cancel=None):
+    """Read FP, optional LED TTL, optional partner LED TTL, and syringe channels for TTL infusion processing."""
+    warnings = []
+    with h5py.File(recording.path, "r") as f:
+        checkpoint(cancel)
+        fp = _channel(f, recording, sweep, fp_position)
+        ttl = None
+        if ttl_position is not None and not uses_ao_schedule(fp_position, ttl_position):
+            checkpoint(cancel)
+            ttl = _channel(f, recording, sweep, ttl_position)
+        other_ttl = None
+        if other_ttl_position is not None and other_ttl_position > 0:
+            checkpoint(cancel)
+            other_ttl = _channel(f, recording, sweep, other_ttl_position)
+        checkpoint(cancel)
+        intervals = _read_pulses(f, recording, sweep, syringe_position, threshold, "syringe", warnings)
+    return fp, ttl, other_ttl, intervals, warnings
 
 
 def piezo_samples(raw, session, alignment):
@@ -336,6 +454,167 @@ def numeric_csv(path: Path, columns: tuple[str, ...], *, allow_nonfinite_values=
     if len(data) > 1 and np.any(np.diff(data[:, 0]) <= 0):
         raise ValueError(f"Timestamps are not strictly increasing in {path.name}")
     return data
+
+
+def _optional_float(value) -> float | None:
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if np.isfinite(num) else None
+
+
+def _load_piezo_csv(path: Path) -> tuple[np.ndarray, np.ndarray, int]:
+    """Read PiezoTrace.csv, dropping rare backward/duplicate Harp timestamp packets if needed."""
+    try:
+        piezo = numeric_csv(path, ("harp_elapsed_s", "voltage_v"), allow_nonfinite_values=True)
+        return piezo[:, 0], piezo[:, 1], 0
+    except ValueError as exc:
+        if "Timestamps are not strictly increasing" not in str(exc):
+            raise
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        header = next(csv.reader(handle))
+    indexes = [header.index("harp_elapsed_s"), header.index("voltage_v")]
+    data = np.loadtxt(path, delimiter=",", skiprows=1, usecols=indexes, ndmin=2, encoding="utf-8-sig")
+    if data.size == 0:
+        return np.empty(0), np.empty(0), 0
+    times, volts = data[:, 0], data[:, 1]
+    if not np.all(np.isfinite(times)):
+        raise ValueError(f"Non-finite values in {path.name}")
+    keep = np.zeros(len(times), dtype=bool)
+    max_t = -np.inf
+    for i, t in enumerate(times):
+        if t > max_t:
+            keep[i] = True
+            max_t = t
+    dropped = int(len(times) - np.count_nonzero(keep))
+    return times[keep], volts[keep], dropped
+
+
+def read_gonogo_trials(folder: Path, cancel=None) -> list[GoNoGoTrial]:
+    """Read Go/NoGo behavioral trials from ResponseStat.csv + GoTone_StateTransitions.csv + Trials.csv."""
+    resp_path = folder / "ResponseStat.csv"
+    if not resp_path.is_file():
+        return []
+
+    transitions: dict[int, dict[str, float]] = {}
+    trans_path = folder / "GoTone_StateTransitions.csv"
+    if trans_path.is_file():
+        with trans_path.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            cols = set(reader.fieldnames or ())
+            if {"trial", "state_id", "elapsed_time_s"}.issubset(cols):
+                for row in reader:
+                    checkpoint(cancel)
+                    try:
+                        trial_num = int(row["trial"])
+                    except (TypeError, ValueError):
+                        continue
+                    if trial_num <= 0:
+                        continue
+                    t_val = _optional_float(row.get("elapsed_time_s"))
+                    state = (row.get("state_id") or "").strip()
+                    if t_val is not None and state:
+                        bucket = transitions.setdefault(trial_num, {})
+                        bucket.setdefault(state, t_val)
+
+    trial_bounds: dict[int, tuple[float | None, float | None]] = {}
+    trials_path = folder / "Trials.csv"
+    if trials_path.is_file():
+        with trials_path.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            cols = set(reader.fieldnames or ())
+            if {"start_host_elapsed_s", "end_host_elapsed_s"}.issubset(cols):
+                for idx, row in enumerate(reader, 1):
+                    checkpoint(cancel)
+                    trial_bounds[idx] = (
+                        _optional_float(row.get("start_host_elapsed_s")),
+                        _optional_float(row.get("end_host_elapsed_s")),
+                    )
+
+    result: list[GoNoGoTrial] = []
+    with resp_path.open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        cols = set(reader.fieldnames or ())
+        required = {"trial", "trial_type", "is_catch", "response", "timestamp_s"}
+        if not required.issubset(cols):
+            raise ValueError("ResponseStat.csv is missing required Go/NoGo columns")
+        for row in reader:
+            checkpoint(cancel)
+            trial_num = int(row["trial"])
+            trial_type = (row["trial_type"] or "").strip()
+            is_catch = bool(int(row["is_catch"]))
+            response = (row["response"] or "").strip()
+            rt = _optional_float(row.get("reaction_time_s"))
+            iti = _optional_float(row.get("iti_s"))
+            penalty = _optional_float(row.get("penalty_s"))
+            ts = _optional_float(row.get("timestamp_s"))
+
+            trans = transitions.get(trial_num, {})
+            stim_trans = None
+            for state_key in ("CatchTrial", "Go", "NoGo"):
+                if state_key in trans:
+                    stim_trans = trans[state_key]
+                    break
+            if stim_trans is not None and (ts is None or abs(stim_trans - ts) <= 0.02):
+                stimulus_host_s = stim_trans
+            else:
+                stimulus_host_s = ts
+
+            response_host_s = None
+            if response in ("Hit", "FalseAlarm", "CatchHit"):
+                if response in trans:
+                    response_host_s = trans[response]
+                elif stimulus_host_s is not None and rt is not None and rt >= 0:
+                    response_host_s = stimulus_host_s + rt
+
+            bounds = trial_bounds.get(trial_num, (None, None))
+            trial_start_host_s = bounds[0] if bounds[0] is not None else trans.get("ITI", stimulus_host_s)
+            outcome_trans = trans.get(response)
+            trial_end_host_s = bounds[1] if bounds[1] is not None else (
+                outcome_trans if outcome_trans is not None else (
+                    response_host_s if response_host_s is not None else stimulus_host_s
+                )
+            )
+            result.append(GoNoGoTrial(
+                number=trial_num,
+                trial_type=trial_type,
+                is_catch=is_catch,
+                response=response,
+                reaction_time_s=rt,
+                iti_s=iti,
+                penalty_s=penalty,
+                stimulus_host_s=stimulus_host_s,
+                response_host_s=response_host_s,
+                trial_start_host_s=trial_start_host_s,
+                trial_end_host_s=trial_end_host_s,
+            ))
+    return result
+
+
+def read_manual_rewards(folder: Path, cancel=None) -> np.ndarray:
+    """Read ManualReward host elapsed timestamps from GoTone_StateTransitions.csv."""
+    trans_path = folder / "GoTone_StateTransitions.csv"
+    if not trans_path.is_file():
+        return np.empty(0, dtype=float)
+    times: list[float] = []
+    with trans_path.open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        cols = set(reader.fieldnames or ())
+        if not {"state_id", "elapsed_time_s"}.issubset(cols):
+            raise ValueError("GoTone_StateTransitions.csv is missing state_id or elapsed_time_s")
+        for row in reader:
+            checkpoint(cancel)
+            if (row.get("state_id") or "").strip() != "ManualReward":
+                continue
+            t_val = _optional_float(row.get("elapsed_time_s"))
+            if t_val is not None:
+                times.append(t_val)
+    if not times:
+        return np.empty(0, dtype=float)
+    return np.sort(np.asarray(times, dtype=float))
 
 
 def read_sound_trials(path: Path, cancel=None) -> list[SoundTrial]:
@@ -371,6 +650,15 @@ def load_session(path: Path | None, cancel=None, progress=lambda _: None) -> Ses
     path = Path(path)
     progress("Reading TwoCamera timestamps and traces…")
     checkpoint(cancel)
+    summary_path = path / "recording_summary.json"
+    if summary_path.is_file():
+        try:
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            dur = _optional_float(summary.get("duration_s"))
+            if dur is not None and dur > 0:
+                result.duration_s = dur
+        except (OSError, ValueError, TypeError):
+            pass
     try:
         result.do3_host = numeric_csv(path / "DO3Pulses.csv", ("rising_host_elapsed_s",))[:, 0]
     except (OSError, ValueError, StopIteration) as exc:
@@ -387,6 +675,16 @@ def load_session(path: Path | None, cancel=None, progress=lambda _: None) -> Ses
             result.sound_trials = read_sound_trials(trials_path, cancel)
         except (OSError, ValueError, csv.Error) as exc:
             result.warnings.append(f"Sound trials unavailable: {exc}")
+    if (path / "ResponseStat.csv").is_file():
+        try:
+            result.gonogo_trials = read_gonogo_trials(path, cancel)
+        except (OSError, ValueError, csv.Error) as exc:
+            result.warnings.append(f"Go/NoGo trials unavailable: {exc}")
+    if (path / "GoTone_StateTransitions.csv").is_file():
+        try:
+            result.manual_reward_host = read_manual_rewards(path, cancel)
+        except (OSError, ValueError, csv.Error) as exc:
+            result.warnings.append(f"Manual reward timestamps unavailable: {exc}")
     if len(result.do3_host):
         try:
             do3 = numeric_csv(path / "DO3Pulses.csv", ("rising_host_elapsed_s", "falling_host_elapsed_s"))
@@ -397,9 +695,10 @@ def load_session(path: Path | None, cancel=None, progress=lambda _: None) -> Ses
                 result.warnings.append(f"DO3 falling times unavailable for sound matching: {exc}")
     checkpoint(cancel)
     try:
-        piezo = numeric_csv(path / "PiezoTrace.csv", ("harp_elapsed_s", "voltage_v"),
-                            allow_nonfinite_values=True)
-        result.piezo_time, result.piezo_voltage = piezo[:, 0], piezo[:, 1]
+        piezo_time, piezo_voltage, dropped = _load_piezo_csv(path / "PiezoTrace.csv")
+        result.piezo_time, result.piezo_voltage = piezo_time, piezo_voltage
+        if dropped > 0:
+            result.warnings.append(f"Piezo: dropped {dropped:,} out-of-order or duplicate timestamp row(s).")
         invalid = ~np.isfinite(result.piezo_voltage)
         if np.any(invalid):
             result.piezo_voltage[invalid] = np.nan

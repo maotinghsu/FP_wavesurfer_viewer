@@ -1,4 +1,4 @@
-"""Launch with the rig interpreter: python -m fp_viewer [--mode preview|infusion] [data folder, H5, or dataset JSON]."""
+"""Launch with the rig interpreter: python -m fp_viewer [--mode preview|infusion|gonogo] [data folder, H5, or dataset JSON]."""
 import argparse
 import logging
 import sys
@@ -10,9 +10,9 @@ def main():
     parser.add_argument("data", nargs="?", type=Path, help="Initial data folder, H5 file, or infusion dataset JSON")
     parser.add_argument(
         "--mode",
-        choices=("preview", "infusion"),
+        choices=("preview", "infusion", "gonogo"),
         default="preview",
-        help="Start in single-recording preview mode or full-window infusion multi-comparison mode",
+        help="Start in single-recording preview, infusion multi-comparison, or Go/NoGo multi-comparison mode",
     )
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
@@ -49,6 +49,14 @@ def main():
             QtCore.QTimer.singleShot(0, lambda: window.add_multi_files([target]))
         elif target.is_dir():
             QtCore.QTimer.singleShot(0, lambda: window.scan_multi_folder(target))
+    elif args.mode == "gonogo" and args.data is not None:
+        target = Path(args.data)
+        if target.is_file() and target.suffix.lower() == ".json":
+            QtCore.QTimer.singleShot(0, lambda: window.load_gonogo_dataset(target))
+        elif target.is_file() and target.suffix.lower() == ".h5":
+            QtCore.QTimer.singleShot(0, lambda: window.add_gonogo_files([target]))
+        elif target.is_dir():
+            QtCore.QTimer.singleShot(0, lambda: window.scan_gonogo_folder(target))
     return app.exec()
 
 

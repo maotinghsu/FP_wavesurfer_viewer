@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, replace
 import numpy as np
 
 from .data import RawRecording, SessionData, piezo_samples
-from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid
+from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid, prepare_event_processed
 from .processing import Processed, checkpoint
 from .rewards import LickQCEdit, RewardAnalysis, RewardParameters, lick_event_key, piezo_intervals
 from .sync import Alignment
@@ -23,10 +23,13 @@ class LickParameters:
     pre_s: float = 1.
     post_s: float = 5.
     quiet_s: float = 1.
+    signal: str = "dff"
 
     def validate(self):
         if not all(.01 <= duration <= 3600 for duration in (self.pre_s, self.post_s, self.quiet_s)):
             raise ValueError("Lick windows and quiet duration must be between 0.01 and 3600 seconds")
+        if self.signal not in ("dff", "z"):
+            raise ValueError("Unknown FP signal")
 
 
 @dataclass
@@ -54,12 +57,15 @@ class LickAnalysis:
     reward_mask_s: list[list[float]]
     time_s: np.ndarray
     groups: dict[str, LickGroup]
+    sweep_bleach_detrend: bool = False
+    baseline_method: str = ""
 
     def metadata(self):
         return {
             "parameters": asdict(self.params),
-            "baseline_method": BASELINE_DESCRIPTIONS[self.reward_params.baseline_mode],
-            "fp_signal": self.reward_params.signal,
+            "baseline_method": self.baseline_method or BASELINE_DESCRIPTIONS[self.reward_params.baseline_mode],
+            "sweep_bleach_detrend": bool(self.sweep_bleach_detrend),
+            "fp_signal": self.params.signal,
             "fp_color": self.reward_params.fp_color,
             "piezo_threshold_v": self.reward_params.lick_threshold_v,
             "timing_source": ("Native WaveSurfer piezo samples on the acquisition clock" if self.timing_source == "native WaveSurfer piezo"
@@ -133,7 +139,8 @@ def analyze_licks(raw: RawRecording, session: SessionData, processed: Processed,
                   cancel=None, progress=lambda _: None) -> LickAnalysis:
     checkpoint(cancel)
     params.validate()
-    rate = processed.output_hz
+    aligned_fp, eff_mode, baseline_desc, used_bleach = prepare_event_processed(processed, reward.params.baseline_mode)
+    rate = aligned_fp.output_hz
     progress("Finding lick bout onsets…")
     mask = _reward_mask(reward)
     times, all_voltage = piezo_samples(raw, session, alignment)
@@ -164,7 +171,7 @@ def analyze_licks(raw: RawRecording, session: SessionData, processed: Processed,
     masked = _epoch_touches_mask(bouts, params.pre_s, params.post_s, mask)
     candidates = len(reward.first_lick_times_s) + np.count_nonzero(~masked)
     relative = epoch_grid(params.pre_s, params.post_s, rate,
-                          candidates * (2 if reward.params.signal == "z" else 1), "Lick")
+                          candidates * (2 if params.signal == "z" else 1), "Lick")
     first_events = []
     for row in reward.trials:
         onset = reward.first_lick_times_s.get(row["trial"])
@@ -176,15 +183,15 @@ def analyze_licks(raw: RawRecording, session: SessionData, processed: Processed,
     for (key, label, _), events, message in zip(LICK_GROUPS, (first_events, voluntary_events),
                                                  (first_message, voluntary_message)):
         dff = ([], [])
-        z = ([], []) if reward.params.signal == "z" else None
+        z = ([], []) if params.signal == "z" else None
         for index, event in enumerate(events):
             checkpoint(cancel)
             if event["fp_status"] is not None:
                 continue
             if index % 100 == 0:
                 progress(f"Analyzing {label.lower()} {index + 1} / {len(events)}…")
-            add_trial(processed, relative, params.pre_s, params.post_s, raw.duration,
-                      event, event["event"], dff, z, reward.params.baseline_mode)
+            add_trial(aligned_fp, relative, params.pre_s, params.post_s, raw.duration,
+                      event, event["event"], dff, z, eff_mode)
             event["auto_fp_status"] = event["fp_status"]
             if "z_status" in event:
                 event["auto_z_status"] = event["z_status"]
@@ -192,7 +199,8 @@ def analyze_licks(raw: RawRecording, session: SessionData, processed: Processed,
                                average(*z, len(relative)) if z is not None else None, message)
     checkpoint(cancel)
     timing = "native WaveSurfer piezo" if raw.piezo_voltage is not None else alignment.status
-    return LickAnalysis(params, reward.params, reward.source_label, timing, mask, relative, groups)
+    return LickAnalysis(params, reward.params, reward.source_label, timing, mask, relative, groups,
+                        sweep_bleach_detrend=used_bleach, baseline_method=baseline_desc)
 
 
 def apply_lick_qc(base: LickAnalysis, annotations: dict[str, LickQCEdit] | None) -> LickAnalysis:

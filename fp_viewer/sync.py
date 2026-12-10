@@ -13,6 +13,7 @@ class Alignment:
     max_ms: float | None = None
     reason: str = ""
     first_host_index: int = 0
+    first_ws_index: int = 0
 
     @property
     def usable(self) -> bool:
@@ -107,31 +108,75 @@ def manual_alignment(offset_s: float, drift_ppm: float) -> Alignment:
     return Alignment("manual", float(offset_s), float(scale), reason="User-specified timing; no automatic alignment accuracy claim.")
 
 
-def align_sound_sweep(ws_rises, host_rises, duration):
-    """Allow a sound log to cover more time than the selected WaveSurfer sweep."""
-    full = align(ws_rises, host_rises)
-    count = len(ws_rises)
-    if full.usable or count < 3 or count >= len(host_rises):
+def align_sweep(ws_rises, host_rises, duration,
+                ws_falls: np.ndarray | None = None, host_falls: np.ndarray | None = None,
+                session_duration: float | None = None) -> Alignment:
+    """Align a WaveSurfer sweep and TwoCamera session, allowing leading/trailing unmatched pulses."""
+    full = align(ws_rises, host_rises, ws_falls, host_falls)
+    if full.usable:
         return full
-    if not np.all(np.isfinite(host_rises)) or np.any(np.diff(host_rises) <= 0):
+    ws = np.asarray(ws_rises, dtype=float)
+    host = np.asarray(host_rises, dtype=float)
+    ws_count, host_count = len(ws), len(host)
+    if not ws_count or not host_count:
+        return full
+    if not np.all(np.isfinite(ws)) or not np.all(np.isfinite(host)):
+        return full
+    if (ws_count > 1 and np.any(np.diff(ws) <= 0)) or (host_count > 1 and np.any(np.diff(host) <= 0)):
         return full
 
-    match = None
-    for first in range(len(host_rises) - count + 1):
-        stop = first + count
-        candidate = align(ws_rises, host_rises[first:stop])
-        if not candidate.usable:
-            continue
-        # Every skipped host pulse must map outside the recorded sweep, with
-        # a margin equal to the automatic fit's maximum allowed residual.
-        if first and candidate.to_ws(host_rises[first - 1]) > -.01:
-            continue
-        if stop < len(host_rises) and candidate.to_ws(host_rises[stop]) < duration + .01:
-            continue
-        if match is not None:
-            full.reason += " More than one DO3 subsequence fits this sweep."
-            return full
-        candidate.first_host_index = first
-        candidate.reason = f"Matched {count} DO3 pulses within the selected sweep. " + candidate.reason
-        match = candidate
-    return match or full
+    if ws_count < host_count and ws_count >= 3:
+        match = None
+        for first in range(host_count - ws_count + 1):
+            stop = first + ws_count
+            candidate = align(ws, host[first:stop])
+            if not candidate.usable:
+                continue
+            # Every skipped host pulse must map outside the recorded sweep, with
+            # a margin equal to the automatic fit's maximum allowed residual.
+            if first and candidate.to_ws(host[first - 1]) > -.01:
+                continue
+            if stop < host_count and candidate.to_ws(host[stop]) < duration + .01:
+                continue
+            if match is not None:
+                full.reason += " More than one DO3 subsequence fits this sweep."
+                return full
+            candidate.first_host_index = first
+            candidate.reason = f"Matched {ws_count} DO3 pulses within the selected sweep. " + candidate.reason
+            match = candidate
+        return match or full
+
+    if ws_count > host_count and host_count >= 3:
+        sess_end = (
+            float(session_duration)
+            if (session_duration is not None and np.isfinite(session_duration) and session_duration > 0)
+            else float(host[-1])
+        )
+        match = None
+        for first in range(ws_count - host_count + 1):
+            stop = first + host_count
+            candidate = align(ws[first:stop], host)
+            if not candidate.usable:
+                continue
+            if first and candidate.to_session(ws[first - 1]) > .01:
+                continue
+            if stop < ws_count and candidate.to_session(ws[stop]) < sess_end - .01:
+                continue
+            if match is not None:
+                full.reason += " More than one WaveSurfer pulse subsequence fits this session."
+                return full
+            candidate.first_ws_index = first
+            candidate.reason = (
+                f"Matched {host_count} of {ws_count} WaveSurfer pulses "
+                f"({first} leading, {ws_count - stop} trailing outside session). "
+                + candidate.reason
+            )
+            match = candidate
+        return match or full
+
+    return full
+
+
+def align_sound_sweep(ws_rises, host_rises, duration):
+    """Allow a sound log to cover more time than the selected WaveSurfer sweep."""
+    return align_sweep(ws_rises, host_rises, duration)

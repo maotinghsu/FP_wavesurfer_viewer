@@ -267,7 +267,8 @@ def test_qc_filtering_recomputes_averages_and_preserves_auto_exclusions(dual_exa
     p = Pipeline().run(inspect_h5(path), "sweep_0001", folder, Parameters(green_enabled=True, piezo_channel=7))
     rp = RewardParameters(source="alignment", signal="z", pre_s=.3, post_s=.5, bin_s=.1, fp_color="green")
     base_reward = analyze_rewards(p.raw, p.session, p.green_processed, p.alignment, rp)
-    base_lick = analyze_licks(p.raw, p.session, p.green_processed, p.alignment, base_reward, LickParameters(.2, .4))
+    base_lick = analyze_licks(p.raw, p.session, p.green_processed, p.alignment, base_reward,
+                              LickParameters(.2, .4, signal="z"))
 
     assert base_lick.groups["reward_first_lick"].dff.numbers == [1, 2, 3, 4]
     ev2 = base_lick.groups["reward_first_lick"].events[1]
@@ -421,8 +422,8 @@ def test_integrated_tab_qc_exclude_note_and_reload_persistence(app, dual_example
         window.apply()
         wait_for(lambda: window.job is None)
 
-        # Single integrated tab instead of separate Lick-aligned FP and Lick QC tabs.
-        assert window.plot_tabs.count() == 6
+        # Single integrated tab instead of separate Lick-aligned FP and Lick QC tabs, plus Go/NoGo tab.
+        assert window.plot_tabs.count() == 7
         window.plot_tabs.setCurrentWidget(window.lick_workspace)
         assert window.lick_panel.isVisible() and window.qc_panel.isVisible()
 

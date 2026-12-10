@@ -107,6 +107,28 @@ def _populate_all_tabs(win: MainWindow):
     mp.across_qc_f0.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
     mp.across_baseline_region.setRegion((-10.0, 0.0))
     mp.across_baseline_region.show()
+    bx = np.linspace(0.7, 1.0, 40)
+    mp.ctrl_scatter_item.setData(x=bx, y=0.8 * bx + 0.2)
+    mp.ctrl_prop_line.setData(np.array([0.7, 1.0]), 1.0 * np.array([0.7, 1.0]))
+    mp.ctrl_aff_line.setData(np.array([0.7, 1.0]), 0.8 * np.array([0.7, 1.0]) + 0.2)
+    mp.ctrl_proj_env.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
+    mp.ctrl_proj_prop.setData(t, 0.5 * np.exp(-t / 50.0) + 0.3)
+    mp.ctrl_proj_aff.setData(t, 0.45 * np.exp(-t / 50.0) + 0.35)
+    mp.ctrl_baseline_region.setRegion((-10.0, 0.0))
+    mp.ctrl_baseline_region.show()
+
+    gn_plot = win.gonogo_panel.plots["overlay"]
+    gn_plot.addLegend(offset=(8, 4))
+    gn_plot.plot(rt, np.sin(rt) * 2.0, pen=pg.mkPen("#2e8b57", width=2.0), name="Hit (n=5)")
+
+    gmp = win.gonogo_multi_panel
+    gw_plot = gmp.within_plots["overlay"]
+    gw_plot.addLegend(offset=(8, 4))
+    gw_plot.plot(rt, np.cos(rt) * 2.0, pen=pg.mkPen("#2e8b57", width=2.0), name="Hit (5)")
+
+    ga_plot = gmp.across_plots["overlay"]
+    ga_plot.addLegend(offset=(8, 4))
+    ga_plot.plot(rt, np.sin(rt) * 1.5, pen=pg.mkPen("#ad4057", width=2.0), name="False Alarm (n=2)")
 
 
 def test_every_figure_exports_in_all_formats(app, tmp_path):
@@ -130,16 +152,22 @@ def test_every_figure_exports_in_all_formats(app, tmp_path):
             ("lick", "preview", 4, win.lick_panel.graphics),
             ("lick_qc", "preview", 4, win.qc_panel.graphics),
             ("infusion_bleach", "preview", 5, win.bleach_panel.graphics),
+            ("gonogo", "preview", 6, win.gonogo_panel.graphics),
             ("infusion_multi_within", "infusion", 0, win.infusion_multi_panel.within_graphics),
             ("infusion_multi_across", "infusion", 1, win.infusion_multi_panel.across_graphics),
+            ("infusion_multi_control_fit", "infusion", 2, win.infusion_multi_panel.ctrl_graphics),
+            ("gonogo_multi_within", "gonogo", 0, win.gonogo_multi_panel.within_graphics),
+            ("gonogo_multi_across", "gonogo", 1, win.gonogo_multi_panel.across_graphics),
         ]
 
         for name, mode, tab_idx, graphics in canvases:
             win.set_mode(mode)
             if mode == "preview":
                 win.plot_tabs.setCurrentIndex(tab_idx)
-            else:
+            elif mode == "infusion":
                 win.infusion_multi_panel.view_tabs.setCurrentIndex(tab_idx)
+            else:
+                win.gonogo_multi_panel.view_tabs.setCurrentIndex(tab_idx)
             QtWidgets.QApplication.processEvents()
 
             scene = graphics.scene()

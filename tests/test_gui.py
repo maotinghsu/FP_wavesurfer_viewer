@@ -2,7 +2,7 @@ import time
 import cv2
 import numpy as np
 
-from PySide6 import QtWidgets, QtTest
+from PySide6 import QtCore, QtWidgets, QtTest
 import pytest
 
 from fp_viewer.gui import MainWindow, Job
@@ -61,6 +61,8 @@ def test_gui_load_change_seek_and_close(app, example, tmp_path):
     finally:
         window.close()
         wait_for(lambda: not window.isVisible())
+        window.deleteLater()
+        app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
 
 
 def test_background_cancellation(app):
@@ -204,3 +206,88 @@ def test_reward_tab_and_selectable_channels(app, example, tmp_path):
     finally:
         window.close()
         wait_for(lambda: not window.isVisible())
+        window.deleteLater()
+        app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_independent_signal_options_across_preview_tabs(app, example, tmp_path):
+    h5, folder, _, _ = example
+    (folder / "Trials.csv").write_text(
+        "sound_id,start_host_elapsed_s,sound_start_host_elapsed_s,sound_stop_host_elapsed_s,status\n"
+        "11,0,0,0.1,completed_no_infusion\n"
+        "10,1.5,2,2.1,completed_with_infusion\n"
+        "11,4,4,4.1,completed_no_infusion\n"
+        "10,6,6,6.1,completed_no_infusion\n"
+    )
+    settings_path = tmp_path / "settings.json"
+    window = MainWindow(h5, settings_path=settings_path, auto_discover=False)
+    window.show()
+    try:
+        rp, tp, lp, bp = window.reward_panel, window.tone_panel, window.lick_panel, window.bleach_panel
+        rp.source.setCurrentIndex(rp.source.findData("alignment"))
+        rp.pre.setValue(.5)
+        rp.post.setValue(.5)
+        rp.signal.setCurrentIndex(rp.signal.findData("z"))
+        lp.pre.setValue(.3)
+        lp.post.setValue(.4)
+        lp.signal.setCurrentIndex(lp.signal.findData("dff"))
+        tp.pre.setValue(.5)
+        tp.post.setValue(.5)
+        tp.signal.setCurrentIndex(tp.signal.findData("z"))
+        bp.signal.setCurrentIndex(bp.signal.findData("dff"))
+        bp.baseline_window.setCurrentIndex(bp.baseline_window.findData("manual"))
+        bp.baseline_start.setValue(1.)
+        bp.baseline_end.setValue(3.)
+        bp.model.setCurrentIndex(bp.model.findData("linear"))
+
+        window.scan()
+        wait_for(lambda: window.job is None)
+        window.apply()
+        wait_for(lambda: window.job is None)
+        bp.apply_button.click()
+        wait_for(lambda: window.job is None)
+
+        assert window.reward_result.z is not None
+        assert window.lick_result.groups["reward_first_lick"].z is None
+        assert tp.result.z_groups is not None
+        assert bp.result.params.signal == "dff"
+        assert "FP z-score" in rp.fp_plot.getAxis("left").labelText
+        assert "ΔF/F" in lp.plots["reward_first_lick"].getAxis("left").labelText
+        assert "FP z-score" in tp.plots[10].getAxis("left").labelText
+        assert "ΔF/F" in bp.corrected_plot.getAxis("left").labelText
+
+        # Flipping Lick to Z-score does not alter Reward result.
+        reward_ref = window.reward_result
+        lp.signal.setCurrentIndex(lp.signal.findData("z"))
+        assert window.reward_result is reward_ref and window.lick_result is None
+        lp.apply_button.click()
+        wait_for(lambda: window.job is None)
+        assert window.reward_result is reward_ref
+        assert window.lick_result.groups["reward_first_lick"].z is not None
+        assert "FP z-score" in lp.plots["reward_first_lick"].getAxis("left").labelText
+
+        # Verify visibility at both normal and compact sizes across Lick and Tone tabs.
+        for tab, controls in ((window.lick_workspace, (lp.pre, lp.post, lp.quiet, lp.signal, lp.apply_button)),
+                              (tp, (tp.pre, tp.post, tp.color, tp.signal, tp.baseline_mode, tp.apply_button))):
+            window.plot_tabs.setCurrentWidget(tab)
+            for size in ((1380, 940), (900, 700)):
+                window.resize(*size)
+                app.processEvents()
+                assert all(c.isVisible() for c in controls)
+    finally:
+        window.close()
+        wait_for(lambda: not window.isVisible())
+        window.deleteLater()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+    reopened = MainWindow(h5, settings_path=settings_path, auto_discover=False)
+    try:
+        assert reopened.reward_panel.signal.currentData() == "z"
+        assert reopened.lick_panel.signal.currentData() == "z"
+        assert reopened.tone_panel.signal.currentData() == "z"
+        assert reopened.bleach_panel.signal.currentData() == "dff"
+    finally:
+        reopened.close()
+        wait_for(lambda: not reopened.isVisible())
+        reopened.deleteLater()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)

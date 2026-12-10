@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid
+from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid, prepare_event_processed
 from .processing import checkpoint
 
 
@@ -19,6 +19,7 @@ class ToneParameters:
     post_s: float = 10.
     fp_color: str = "red"
     baseline_mode: str = "linear"
+    signal: str = "dff"
 
     def validate(self):
         if not (0 < self.pre_s <= 3600 and 0 < self.post_s <= 3600):
@@ -27,6 +28,8 @@ class ToneParameters:
             raise ValueError("Unknown FP color")
         if self.baseline_mode not in BASELINE_DESCRIPTIONS:
             raise ValueError("Unknown baseline mode")
+        if self.signal not in ("dff", "z"):
+            raise ValueError("Unknown FP signal")
 
 
 @dataclass
@@ -36,12 +39,25 @@ class ToneAnalysis:
     groups: dict[int, Average]
     trials: list[dict]
     message: str
+    z_groups: dict[int, Average] | None = None
+    sweep_bleach_detrend: bool = False
+    baseline_method: str = ""
+
+    @property
+    def display_groups(self) -> dict[int, Average]:
+        return self.z_groups if self.z_groups is not None else self.groups
 
     def metadata(self):
-        return {"parameters": asdict(self.params), "baseline_method": BASELINE_DESCRIPTIONS[self.params.baseline_mode],
+        return {"parameters": asdict(self.params),
+                "baseline_method": self.baseline_method or BASELINE_DESCRIPTIONS[self.params.baseline_mode],
+                "sweep_bleach_detrend": bool(self.sweep_bleach_detrend),
                 "source": "Trials.csv sound playback timestamps and IDs",
                 "nominal_duration_s": TONE_DURATION_S, "do3_match_tolerance_s": DO3_MATCH_S,
-                "groups": {sid: {"frequency": label, "included_trials": self.groups[sid].numbers}
+                "zscore": "Optional; each corrected trial uses its own pre-tone mean and sample SD (ddof=1)",
+                "sem": "Sample SD across included trials divided by sqrt(n); unavailable for n < 2",
+                "groups": {sid: {"frequency": label,
+                                 "included_trials": self.groups[sid].numbers,
+                                 "included_z_trials": self.z_groups[sid].numbers if self.z_groups is not None else None}
                            for sid, label, _ in TONE_GROUPS},
                 "message": self.message, "trials": self.trials}
 
@@ -49,13 +65,14 @@ class ToneAnalysis:
 def mirrored_edges(trials, session, raw, alignment, cancel):
     """Identify unique DO3 windows before using the measured WaveSurfer rise."""
     rises, falls = session.do3_host, session.do3_fall_host
-    if alignment.status != "automatic" or not len(rises) or len(rises) != len(falls):
+    if alignment.status != "automatic" or alignment.matched <= 0 or not len(rises) or len(rises) != len(falls):
         return {}
-    if alignment.matched != len(raw.alignment_rises):
-        return {}
+    ws_matched = raw.alignment_rises[alignment.first_ws_index : alignment.first_ws_index + alignment.matched]
     first = alignment.first_host_index
     matched = slice(first, first + alignment.matched)
     rises, falls = rises[matched], falls[matched]
+    if len(ws_matched) != alignment.matched or len(rises) != alignment.matched:
+        return {}
     matches = {}
     for trial in trials:
         checkpoint(cancel)
@@ -67,17 +84,20 @@ def mirrored_edges(trials, session, raw, alignment, cancel):
         if len(candidates) == 1:
             matches[trial.number] = a + candidates[0]
     counts = Counter(matches.values())
-    return {number: float(raw.alignment_rises[index]) for number, index in matches.items() if counts[index] == 1}
+    return {number: float(ws_matched[index]) for number, index in matches.items() if counts[index] == 1}
 
 
 def analyze_tones(raw, session, processed, alignment, params, cancel=None, progress=lambda _: None):
     params.validate()
     progress("Calculating tone-aligned FP by sound ID…")
+    aligned_fp, eff_mode, baseline_desc, used_bleach = prepare_event_processed(processed, params.baseline_mode)
     labels = {sid: label for sid, label, _ in TONE_GROUPS}
     trials = [trial for trial in session.sound_trials if trial.sound_id in labels]
     edges = mirrored_edges(session.sound_trials, session, raw, alignment, cancel)
-    relative = epoch_grid(params.pre_s, params.post_s, processed.output_hz, len(trials), "Tone")
+    relative = epoch_grid(params.pre_s, params.post_s, aligned_fp.output_hz,
+                          len(trials) * (2 if params.signal == "z" else 1), "Tone")
     metrics = {sid: ([], []) for sid in labels}
+    z_metrics = {sid: ([], []) for sid in labels} if params.signal == "z" else None
     rows = []
     for trial in trials:
         checkpoint(cancel)
@@ -97,11 +117,14 @@ def analyze_tones(raw, session, processed, alignment, params, cancel=None, progr
             else:
                 row.update(onset_s=float(alignment.to_ws(start)), timing_source="mapped_sound_start")
             if 0 <= row["onset_s"] < raw.duration:
-                add_trial(processed, relative, params.pre_s, params.post_s, raw.duration,
-                          row, trial.number, metrics[sid], None, params.baseline_mode)
+                add_trial(aligned_fp, relative, params.pre_s, params.post_s, raw.duration,
+                          row, trial.number, metrics[sid],
+                          z_metrics[sid] if z_metrics is not None else None, eff_mode)
             else:
                 row["fp_status"] = "outside_selected_sweep"
     groups = {sid: average(*metric, len(relative)) for sid, metric in metrics.items()}
+    z_groups = ({sid: average(*metric, len(relative)) for sid, metric in z_metrics.items()}
+                if z_metrics is not None else None)
     sources = {row["timing_source"] for row in rows if row["fp_status"] == "included"}
     if not trials:
         message = "The selected TwoCamera folder has no sound ID 10 or 11 trials in Trials.csv."
@@ -115,4 +138,5 @@ def analyze_tones(raw, session, processed, alignment, params, cancel=None, progr
         message = "Aligned to sound start timestamps mapped to WaveSurfer time."
     else:
         message = "Aligned to recorded DO3 edges and mapped sound start timestamps."
-    return ToneAnalysis(params, relative, groups, rows, message)
+    return ToneAnalysis(params, relative, groups, rows, message, z_groups,
+                        sweep_bleach_detrend=used_bleach, baseline_method=baseline_desc)

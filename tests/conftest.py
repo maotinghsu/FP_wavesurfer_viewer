@@ -2,11 +2,25 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from pathlib import Path
+import gc
 import json
 
 import h5py
 import numpy as np
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _flush_qt_gc():
+    yield
+    from PySide6 import QtCore, QtWidgets
+    application = QtWidgets.QApplication.instance()
+    if application is not None:
+        application.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        application.processEvents()
+        gc.collect()
+        application.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        application.processEvents()
 
 
 @pytest.fixture(scope="session")

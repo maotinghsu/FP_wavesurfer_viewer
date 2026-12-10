@@ -11,7 +11,15 @@ import pyqtgraph as pg
 
 from .analysis_views import _add_syringe_markers, _clear_plot_items, number
 from .data import Recording
-from .infusion_bleach import BASELINE_WINDOW_MODES, BLEACH_MODELS, BLEACH_SIGNALS
+from .infusion_bleach import (
+    BASELINE_WINDOW_MODES,
+    BLEACH_MODELS,
+    BLEACH_SIGNALS,
+    CONTROL_SCALING_MODES,
+    ControlFitDiagnostic,
+    compute_control_fit_diagnostic,
+    format_double_exp_equation,
+)
 from .infusion_multi import (
     ANALYSIS_MODES,
     GRID_MODES,
@@ -24,7 +32,7 @@ from .infusion_multi import (
     suggest_mouse_and_drug,
 )
 from .infusions import INFUSION_EPOCH_MODES, evaluate_infusion_f0
-from .processing import Parameters
+from .processing import PROCESSING_MODES, Parameters, uses_ao_schedule
 
 _COL_USE = 0
 _COL_MOUSE = 1
@@ -218,6 +226,8 @@ class InfusionMultiPanel(W.QWidget):
         self.drug_checks: dict[str, W.QCheckBox] = {}
         self._within_qc_items: list[tuple[pg.PlotItem, object]] = []
         self._across_qc_items: list[tuple[pg.PlotItem, object]] = []
+        self._ctrl_proj_items: list[tuple[pg.PlotItem, object]] = []
+        self._ctrl_diag: ControlFitDiagnostic | None = None
 
         self._build_ui()
         self._sync_mode_controls()
@@ -309,6 +319,11 @@ class InfusionMultiPanel(W.QWidget):
         p = self._params_init
         proc = self._proc_init
 
+        self.processing_mode = W.QComboBox()
+        for key, label in PROCESSING_MODES:
+            self.processing_mode.addItem(label, key)
+        self.processing_mode.setCurrentIndex(max(0, self.processing_mode.findData(proc.processing_mode)))
+
         self.fp_color = W.QComboBox()
         self.fp_color.addItem("Red FP", "red")
         self.fp_color.addItem("Green FP", "green")
@@ -337,10 +352,62 @@ class InfusionMultiPanel(W.QWidget):
         self.output_hz = number(proc.output_hz, 0.01, 1000000.0, " Hz", 3)
         self.pulse_threshold_v = number(proc.pulse_threshold_v, -100.0, 100.0, " V", 3)
 
+        self.red_ttl_channel = W.QSpinBox()
+        self.red_ttl_channel.setRange(0, 256)
+        self.red_ttl_channel.setSpecialValueText("Same as FP")
+        self.red_ttl_channel.setToolTip("Same as FP (0 or equal to Red FP channel) uses the WaveSurfer AO schedule; set a different AI channel only if TTL is recorded separately.")
+        self.red_ttl_channel.setValue(proc.red_ttl_channel)
+        self.green_ttl_channel = W.QSpinBox()
+        self.green_ttl_channel.setRange(0, 256)
+        self.green_ttl_channel.setSpecialValueText("Same as FP")
+        self.green_ttl_channel.setToolTip("Same as FP (0 or equal to Green FP channel) uses the WaveSurfer AO schedule; set a different AI channel only if TTL is recorded separately.")
+        self.green_ttl_channel.setValue(proc.green_ttl_channel)
+        self.ttl_period_ms = number(proc.ttl_period_ms, 0.2, 10000.0, " ms", 3)
+        self.ttl_pulse_ms = number(proc.ttl_pulse_ms, 0.05, 10000.0, " ms", 3)
+        self.red_ttl_delay_ms = number(proc.red_ttl_delay_ms, 0.0, 10000.0, " ms", 3)
+        self.green_ttl_delay_ms = number(proc.green_ttl_delay_ms, 0.0, 10000.0, " ms", 3)
+        self.ttl_skip_ms = number(proc.ttl_skip_ms, 0.0, 1000.0, " ms", 3)
+        self.ttl_avg_ms = number(proc.ttl_avg_ms, 0.05, 1000.0, " ms", 3)
+        self.ttl_dark_skip_ms = number(proc.ttl_dark_skip_ms, 0.0, 1000.0, " ms", 3)
+        self.ttl_dark_avg_ms = number(proc.ttl_dark_avg_ms, 0.0, 1000.0, " ms", 3)
+        self.ttl_dark_avg_ms.setSpecialValueText("Full dark")
+        self.ttl_threshold_v = number(proc.ttl_threshold_v, -100.0, 100.0, " V", 3)
+        self.ttl_subtract_dark = W.QCheckBox("Subtract dark")
+        self.ttl_subtract_dark.setChecked(proc.ttl_subtract_dark)
+        self.ttl_subtract_dark.setToolTip("Subtract per-cycle dark-cycle mean from each LED ON average.")
+        self.ttl_dual_led = W.QCheckBox("Dual-LED mask")
+        self.ttl_dual_led.setChecked(proc.red_enabled and proc.green_enabled)
+        self.ttl_dual_led.setToolTip("Exclude the other LED's schedule/TTL from dark cycles when both wavelengths were delivered.")
+
+        proc_form.addRow("Method", self.processing_mode)
         proc_form.addRow("FP color", self.fp_color)
-        proc_form.addRow("Ch (Red/Grn/Syr)", ch_widget)
-        proc_form.addRow("Carriers (R / G)", self._pair_widget(self.carrier_hz, self.green_carrier_hz))
-        proc_form.addRow("LP / Output rate", self._pair_widget(self.lowpass_hz, self.output_hz))
+        proc_form.addRow("Ch (R / G / Syr)", ch_widget)
+
+        self._demod_proc_rows: list[tuple[W.QWidget, W.QWidget]] = []
+        for label_text, widget in (
+            ("Carriers (R / G)", self._pair_widget(self.carrier_hz, self.green_carrier_hz)),
+            ("LP / Output rate", self._pair_widget(self.lowpass_hz, self.output_hz)),
+        ):
+            lbl = W.QLabel(label_text)
+            proc_form.addRow(lbl, widget)
+            self._demod_proc_rows.append((lbl, widget))
+
+        self._ttl_proc_rows: list[tuple[W.QWidget | None, W.QWidget]] = []
+        for label_text, widget in (
+            ("Period / Pulse", self._pair_widget(self.ttl_period_ms, self.ttl_pulse_ms)),
+            ("Delay (R / G)", self._pair_widget(self.red_ttl_delay_ms, self.green_ttl_delay_ms)),
+            ("Skip / Avg (ms)", self._pair_widget(self.ttl_skip_ms, self.ttl_avg_ms)),
+            ("Dark skip / win", self._pair_widget(self.ttl_dark_skip_ms, self.ttl_dark_avg_ms)),
+            ("TTL Ch (R / G)", self._pair_widget(self.red_ttl_channel, self.green_ttl_channel)),
+            ("TTL thresh", self.ttl_threshold_v),
+        ):
+            lbl = W.QLabel(label_text)
+            proc_form.addRow(lbl, widget)
+            self._ttl_proc_rows.append((lbl, widget))
+        ttl_flags = self._pair_widget(self.ttl_subtract_dark, self.ttl_dual_led)
+        proc_form.addRow(ttl_flags)
+        self._ttl_proc_rows.append((None, ttl_flags))
+
         proc_form.addRow("Syringe thresh", self.pulse_threshold_v)
         left_layout.addWidget(proc_group)
 
@@ -366,6 +433,15 @@ class InfusionMultiPanel(W.QWidget):
         self.signal.setCurrentIndex(max(0, self.signal.findData(p.signal)))
 
         # Bleach-specific controls
+        self.detrend_with_control = W.QCheckBox("Detrend with control double exp")
+        self.detrend_with_control.setChecked(p.detrend_with_control)
+
+        self.control_scaling = W.QComboBox()
+        for key, label, desc in CONTROL_SCALING_MODES:
+            self.control_scaling.addItem(label, key)
+            self.control_scaling.setItemData(self.control_scaling.count() - 1, desc, QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.control_scaling.setCurrentIndex(max(0, self.control_scaling.findData(p.control_scaling)))
+
         self.baseline_window = W.QComboBox()
         for key, label in BASELINE_WINDOW_MODES:
             self.baseline_window.addItem(label, key)
@@ -400,6 +476,9 @@ class InfusionMultiPanel(W.QWidget):
         bl_form = W.QFormLayout(self._bleach_box)
         bl_form.setContentsMargins(0, 0, 0, 0)
         bl_form.setVerticalSpacing(3)
+        bl_form.addRow(self.detrend_with_control)
+        self._control_scaling_label = W.QLabel("Control scale")
+        bl_form.addRow(self._control_scaling_label, self.control_scaling)
         bl_form.addRow("Baseline", self.baseline_window)
         bl_form.addRow("Start / End", self._pair_widget(self.baseline_start, self.baseline_end))
         bl_form.addRow("Aligned grid", self.grid_mode)
@@ -444,20 +523,27 @@ class InfusionMultiPanel(W.QWidget):
 
         self._build_within_tab(p)
         self._build_across_tab(p)
+        self._build_control_fit_tab()
 
         # Connect parameter invalidation signals
         for combo in (
-            self.fp_color, self.analysis_mode, self.model, self.signal,
-            self.baseline_window, self.grid_mode, self.epoch_mode,
+            self.processing_mode, self.fp_color, self.analysis_mode, self.model, self.signal,
+            self.control_scaling, self.baseline_window, self.grid_mode, self.epoch_mode,
         ):
             combo.currentIndexChanged.connect(lambda *_: self._fit_param_changed())
         for spinbox in (
             self.fp_channel, self.green_channel, self.syringe_channel,
             self.carrier_hz, self.green_carrier_hz, self.lowpass_hz, self.output_hz,
-            self.pulse_threshold_v, self.baseline_start, self.baseline_end,
+            self.red_ttl_channel, self.green_ttl_channel,
+            self.ttl_period_ms, self.ttl_pulse_ms, self.red_ttl_delay_ms, self.green_ttl_delay_ms,
+            self.ttl_skip_ms, self.ttl_avg_ms, self.ttl_dark_skip_ms, self.ttl_dark_avg_ms,
+            self.ttl_threshold_v, self.pulse_threshold_v, self.baseline_start, self.baseline_end,
             self.window_pre, self.window_post, self.epoch_pre, self.epoch_post, self.smooth,
         ):
             spinbox.valueChanged.connect(lambda *_: self._fit_param_changed())
+        self.detrend_with_control.toggled.connect(lambda *_: self._fit_param_changed())
+        for check in (self.ttl_subtract_dark, self.ttl_dual_led):
+            check.toggled.connect(lambda *_: self._fit_param_changed())
 
     @staticmethod
     def _pair_widget(left: W.QWidget, right: W.QWidget) -> W.QWidget:
@@ -558,7 +644,7 @@ class InfusionMultiPanel(W.QWidget):
         zero_line.setZValue(-8)
         self.within_main_plot.addItem(zero_line, ignoreBounds=True)
         self.within_main_plot.setLabel("left", "ΔF/F₀ (%)")
-        self.within_qc_plot.setLabel("left", "Demodulated FP")
+        self.within_qc_plot.setLabel("left", "Extracted FP")
         self.within_qc_plot.setLabel("bottom", "Time from infusion onset", units="s")
 
         self.within_baseline_region = pg.LinearRegionItem(
@@ -672,7 +758,7 @@ class InfusionMultiPanel(W.QWidget):
         zero_line.setZValue(-8)
         self.across_main_plot.addItem(zero_line, ignoreBounds=True)
         self.across_main_plot.setLabel("left", "ΔF/F₀ (%)")
-        self.across_qc_plot.setLabel("left", "Demodulated FP")
+        self.across_qc_plot.setLabel("left", "Extracted FP")
         self.across_qc_plot.setLabel("bottom", "Time from infusion onset", units="s")
 
         self.across_baseline_region = pg.LinearRegionItem(
@@ -696,6 +782,108 @@ class InfusionMultiPanel(W.QWidget):
 
         self.view_tabs.addTab(tab, "Across-Mice Comparison")
 
+    def _build_control_fit_tab(self) -> None:
+        tab = W.QWidget()
+        layout = W.QVBoxLayout(tab)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        bar = W.QHBoxLayout()
+        bar.addWidget(W.QLabel("Mouse"))
+        self.ctrl_mouse_box = W.QComboBox()
+        self.ctrl_mouse_box.setMinimumContentsLength(7)
+        self.ctrl_mouse_box.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ctrl_mouse_box.currentIndexChanged.connect(lambda *_: self._ctrl_mouse_changed())
+        bar.addWidget(self.ctrl_mouse_box)
+
+        bar.addWidget(W.QLabel("Sweep"))
+        self.ctrl_entry_box = W.QComboBox()
+        self.ctrl_entry_box.setMinimumContentsLength(10)
+        self.ctrl_entry_box.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ctrl_entry_box.currentIndexChanged.connect(lambda *_: self._render_control_fit(fit_view=True))
+        bar.addWidget(self.ctrl_entry_box, 1)
+
+        self.ctrl_compare_check = W.QCheckBox("Compare both")
+        self.ctrl_compare_check.setChecked(True)
+        self.ctrl_compare_check.setToolTip(
+            "Overlay both Proportional (α·B) and Constrained affine (a·B + c) lines to compare inside the pre-infusion window."
+        )
+        self.ctrl_compare_check.toggled.connect(lambda *_: self._render_control_fit(fit_view=False))
+        bar.addWidget(self.ctrl_compare_check)
+
+        self.ctrl_fit_button = W.QPushButton("Fit view")
+        self.ctrl_fit_button.clicked.connect(self.fit_control_view)
+        bar.addWidget(self.ctrl_fit_button)
+        layout.addLayout(bar)
+
+        self.ctrl_equation_label = W.QLabel()
+        self.ctrl_equation_label.setWordWrap(True)
+        self.ctrl_equation_label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.ctrl_equation_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.ctrl_equation_label.setSizePolicy(W.QSizePolicy.Policy.Preferred, W.QSizePolicy.Policy.Minimum)
+        self.ctrl_equation_label.setStyleSheet(
+            "QLabel { background: #f5f8fa; border: 1px solid #d5dfe6; border-radius: 4px; "
+            "padding: 5px 8px; color: #1d3544; }"
+        )
+        layout.addWidget(self.ctrl_equation_label)
+
+        self.ctrl_graphics = pg.GraphicsLayoutWidget()
+        self.ctrl_graphics.setBackground("w")
+        self.ctrl_graphics.setMinimumHeight(260)
+        self.ctrl_graphics.ci.setContentsMargins(2, 2, 2, 2)
+        self.ctrl_graphics.ci.setSpacing(6)
+        scroll = W.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(W.QFrame.Shape.NoFrame)
+        scroll.setWidget(self.ctrl_graphics)
+        layout.addWidget(scroll, 1)
+
+        self.ctrl_scatter_plot = self.ctrl_graphics.addPlot(row=0, col=0)
+        self.ctrl_proj_plot = self.ctrl_graphics.addPlot(row=1, col=0)
+        self.ctrl_graphics.ci.layout.setRowStretchFactor(0, 3)
+        self.ctrl_graphics.ci.layout.setRowStretchFactor(1, 2)
+
+        legend_bg = dict(brush=pg.mkBrush(255, 255, 255, 225), pen=pg.mkPen("#d5dfe6"))
+        self.ctrl_scatter_plot.addLegend(offset=(8, 4), colCount=1, **legend_bg)
+        self.ctrl_proj_plot.addLegend(offset=(-8, 3), colCount=3, **legend_bg)
+        for plot in (self.ctrl_scatter_plot, self.ctrl_proj_plot):
+            plot.showGrid(x=True, y=True, alpha=0.18)
+            plot.getAxis("bottom").enableAutoSIPrefix(False)
+            plot.getAxis("left").setWidth(59)
+            plot.getAxis("left").enableAutoSIPrefix(False)
+
+        self.ctrl_scatter_plot.setTitle("Step 3 · Pre-Infusion Fit: Drug F(t) vs. Control Curve B(t)", size="10pt")
+        self.ctrl_scatter_plot.setLabel("left", "Drug FP env")
+        self.ctrl_scatter_plot.setLabel("bottom", "Control curve B(t)")
+
+        self.ctrl_scatter_item = pg.ScatterPlotItem(size=6, pen=pg.mkPen(None))
+        self.ctrl_scatter_plot.addItem(self.ctrl_scatter_item)
+        self.ctrl_prop_line = self.ctrl_scatter_plot.plot(pen=pg.mkPen("#1c7585", width=2.2))
+        self.ctrl_aff_line = self.ctrl_scatter_plot.plot(pen=pg.mkPen("#c86d1f", width=2.2))
+
+        self.ctrl_proj_plot.setTitle("Full-Sweep Baseline Projection", size="10pt")
+        self.ctrl_proj_plot.setLabel("left", "FP env")
+        self.ctrl_proj_plot.setLabel("bottom", "Time from infusion onset", units="s")
+        self.ctrl_baseline_region = pg.LinearRegionItem(
+            (0, 0), movable=False, brush=(230, 176, 60, 32), pen=pg.mkPen(None)
+        )
+        self.ctrl_baseline_region.setZValue(-10)
+        self.ctrl_proj_plot.addItem(self.ctrl_baseline_region, ignoreBounds=True)
+        self.ctrl_edge_regions = []
+        for _ in range(2):
+            edge = pg.LinearRegionItem((0, 0), movable=False, brush=(215, 70, 70, 26), pen=pg.mkPen(None))
+            edge.setZValue(-11)
+            self.ctrl_proj_plot.addItem(edge, ignoreBounds=True)
+            self.ctrl_edge_regions.append(edge)
+        self.ctrl_proj_env = self.ctrl_proj_plot.plot(pen=pg.mkPen("#425969", width=1.0))
+        self.ctrl_proj_prop = self.ctrl_proj_plot.plot(pen=pg.mkPen("#1c7585", width=1.9))
+        self.ctrl_proj_aff = self.ctrl_proj_plot.plot(pen=pg.mkPen("#c86d1f", width=1.9))
+        for curve in (self.ctrl_proj_env, self.ctrl_proj_prop, self.ctrl_proj_aff):
+            curve.setDownsampling(auto=True, method="peak")
+            curve.setClipToView(True)
+
+        self.view_tabs.addTab(tab, "Control Fit (Step 3)")
+
     # ---- Dataset management ----
 
     def recordings_map(self) -> dict[Path, Recording]:
@@ -711,6 +899,9 @@ class InfusionMultiPanel(W.QWidget):
         return ordered
 
     def processing_parameters(self) -> Parameters:
+        green = self.fp_color.currentData() == "green"
+        dual = self.ttl_dual_led.isChecked()
+        mode = self.processing_mode.currentData() or "demodulation"
         return Parameters(
             carrier_hz=self.carrier_hz.value(),
             lowpass_hz=self.lowpass_hz.value(),
@@ -720,7 +911,21 @@ class InfusionMultiPanel(W.QWidget):
             pulse_threshold_v=self.pulse_threshold_v.value(),
             green_carrier_hz=self.green_carrier_hz.value(),
             green_channel=self.green_channel.value(),
-            green_enabled=(self.fp_color.currentData() == "green"),
+            green_enabled=(green or (mode == "interleaved_ttl" and dual)),
+            red_enabled=((not green) or (mode == "interleaved_ttl" and dual)),
+            processing_mode=mode,
+            red_ttl_channel=self.red_ttl_channel.value(),
+            green_ttl_channel=self.green_ttl_channel.value(),
+            ttl_period_ms=self.ttl_period_ms.value(),
+            ttl_pulse_ms=self.ttl_pulse_ms.value(),
+            green_ttl_delay_ms=self.green_ttl_delay_ms.value(),
+            red_ttl_delay_ms=self.red_ttl_delay_ms.value(),
+            ttl_threshold_v=self.ttl_threshold_v.value(),
+            ttl_skip_ms=self.ttl_skip_ms.value(),
+            ttl_avg_ms=self.ttl_avg_ms.value(),
+            ttl_dark_skip_ms=self.ttl_dark_skip_ms.value(),
+            ttl_dark_avg_ms=self.ttl_dark_avg_ms.value(),
+            ttl_subtract_dark=self.ttl_subtract_dark.isChecked(),
         )
 
     def parameters(self) -> MultiInfusionParameters:
@@ -740,6 +945,10 @@ class InfusionMultiPanel(W.QWidget):
             epoch_post_s=self.epoch_post.value(),
             epoch_mode=self.epoch_mode.currentData(),
             reference_drug=self.reference_drug.currentData() or "",
+            detrend_with_control=bool(
+                self.detrend_with_control.isChecked() and bool(self.reference_drug.currentData())
+            ),
+            control_scaling=self.control_scaling.currentData() or "proportional",
             show_subtracted=self.across_subtract_check.isChecked(),
             show_individual_mice=self.show_mice_check.isChecked(),
             trace_display=self.across_trace_mode.currentData() or "smoothed",
@@ -754,6 +963,7 @@ class InfusionMultiPanel(W.QWidget):
     ) -> None:
         self._updating_controls = True
         try:
+            self.processing_mode.setCurrentIndex(max(0, self.processing_mode.findData(processing.processing_mode)))
             self.fp_color.setCurrentIndex(max(0, self.fp_color.findData(params.fp_color)))
             self.fp_channel.setValue(processing.fp_channel)
             self.green_channel.setValue(processing.green_channel)
@@ -762,11 +972,26 @@ class InfusionMultiPanel(W.QWidget):
             self.green_carrier_hz.setValue(processing.green_carrier_hz)
             self.lowpass_hz.setValue(processing.lowpass_hz)
             self.output_hz.setValue(processing.output_hz)
+            self.red_ttl_channel.setValue(processing.red_ttl_channel)
+            self.green_ttl_channel.setValue(processing.green_ttl_channel)
+            self.ttl_period_ms.setValue(processing.ttl_period_ms)
+            self.ttl_pulse_ms.setValue(processing.ttl_pulse_ms)
+            self.red_ttl_delay_ms.setValue(processing.red_ttl_delay_ms)
+            self.green_ttl_delay_ms.setValue(processing.green_ttl_delay_ms)
+            self.ttl_skip_ms.setValue(processing.ttl_skip_ms)
+            self.ttl_avg_ms.setValue(processing.ttl_avg_ms)
+            self.ttl_dark_skip_ms.setValue(processing.ttl_dark_skip_ms)
+            self.ttl_dark_avg_ms.setValue(processing.ttl_dark_avg_ms)
+            self.ttl_threshold_v.setValue(processing.ttl_threshold_v)
+            self.ttl_subtract_dark.setChecked(processing.ttl_subtract_dark)
+            self.ttl_dual_led.setChecked(processing.red_enabled and processing.green_enabled)
             self.pulse_threshold_v.setValue(processing.pulse_threshold_v)
 
             self.analysis_mode.setCurrentIndex(max(0, self.analysis_mode.findData(params.analysis_mode)))
             self.model.setCurrentIndex(max(0, self.model.findData(params.model)))
             self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
+            self.detrend_with_control.setChecked(params.detrend_with_control)
+            self.control_scaling.setCurrentIndex(max(0, self.control_scaling.findData(params.control_scaling)))
             self.baseline_window.setCurrentIndex(max(0, self.baseline_window.findData(params.baseline_window)))
             self.baseline_start.setValue(params.baseline_start_s)
             self.baseline_end.setValue(params.baseline_end_s)
@@ -942,6 +1167,8 @@ class InfusionMultiPanel(W.QWidget):
                 idx = next((i for i in range(self.reference_drug.count())
                             if (self.reference_drug.itemData(i) or "").casefold() == current.casefold()), 0)
             self.reference_drug.setCurrentIndex(max(0, idx))
+        if hasattr(self, "detrend_with_control"):
+            self._sync_mode_controls()
 
     def _reference_changed(self) -> None:
         if self._updating_controls:
@@ -949,9 +1176,52 @@ class InfusionMultiPanel(W.QWidget):
         self._fit_param_changed()
 
     def _sync_mode_controls(self) -> None:
+        is_ttl = self.processing_mode.currentData() == "interleaved_ttl"
+        for lbl, widget in self._demod_proc_rows:
+            lbl.setVisible(not is_ttl)
+            widget.setVisible(not is_ttl)
+        for lbl, widget in self._ttl_proc_rows:
+            if lbl is not None:
+                lbl.setVisible(is_ttl)
+            widget.setVisible(is_ttl)
+        if is_ttl:
+            green_sel = self.fp_color.currentData() == "green"
+            dual = self.ttl_dual_led.isChecked()
+            red_on = (not green_sel) or dual
+            green_on = green_sel or dual
+            red_sched = uses_ao_schedule(self.fp_channel.value(), self.red_ttl_channel.value())
+            green_sched = uses_ao_schedule(self.green_channel.value(), self.green_ttl_channel.value())
+            sched_mode = (red_on and red_sched) or (green_on and green_sched)
+            ext_ttl = (red_on and not red_sched) or (green_on and not green_sched)
+            self.ttl_period_ms.setEnabled(sched_mode)
+            self.ttl_pulse_ms.setEnabled(sched_mode)
+            self.red_ttl_delay_ms.setEnabled(red_on and red_sched)
+            self.green_ttl_delay_ms.setEnabled(green_on and green_sched)
+            self.ttl_threshold_v.setEnabled(ext_ttl)
         is_bleach = self.analysis_mode.currentData() == "bleach"
         self._bleach_box.setVisible(is_bleach)
         self._epoch_box.setVisible(not is_bleach)
+        has_ref = bool(self.reference_drug.currentData())
+        self.detrend_with_control.setEnabled(has_ref)
+        if has_ref:
+            self.detrend_with_control.setToolTip(
+                "Fit Double exp + offset across each mouse's entire Reference / Control sweep, "
+                "align to first infusion (t_rel), and scale (proportional or constrained affine) "
+                "to each treatment's pre-infusion baseline."
+            )
+        else:
+            self.detrend_with_control.setToolTip(
+                "Select a Reference / Control drug in section 1 (e.g., Saline) to enable control-bleaching detrending."
+            )
+        ctrl_active = is_bleach and has_ref and self.detrend_with_control.isChecked()
+        self._control_scaling_label.setVisible(is_bleach and self.detrend_with_control.isChecked())
+        self.control_scaling.setVisible(is_bleach and self.detrend_with_control.isChecked())
+        self.control_scaling.setEnabled(ctrl_active)
+        self.model.setEnabled(not ctrl_active)
+        self.model.setToolTip(
+            "Control-bleaching detrending always uses full-sweep Double exp + offset from the Reference / Control sweep."
+            if ctrl_active else ""
+        )
         manual_base = self.baseline_window.currentData() == "manual"
         self.baseline_end.setEnabled(manual_base)
         custom_grid = self.grid_mode.currentData() == "custom"
@@ -976,6 +1246,7 @@ class InfusionMultiPanel(W.QWidget):
             combo.setEnabled(False)
         self._clear_within_plots(message)
         self._clear_across_plots(message)
+        self._clear_control_fit_plots(message)
 
     def _clear_within_plots(self, message: str) -> None:
         for item in self._within_drug_curves:
@@ -1019,6 +1290,29 @@ class InfusionMultiPanel(W.QWidget):
         self.drug_checks.clear()
         self.across_summary.setText(message)
         self.across_summary.setToolTip("")
+
+    def _clear_control_fit_plots(self, message: str) -> None:
+        self._ctrl_diag = None
+        self.ctrl_scatter_item.setData([], [])
+        self.ctrl_prop_line.setData([], [])
+        self.ctrl_aff_line.setData([], [])
+        self.ctrl_scatter_plot.legend.clear()
+        self.ctrl_proj_env.setData([], [])
+        self.ctrl_proj_prop.setData([], [])
+        self.ctrl_proj_aff.setData([], [])
+        self.ctrl_proj_plot.legend.clear()
+        self.ctrl_baseline_region.hide()
+        for r in self.ctrl_edge_regions:
+            r.hide()
+        _clear_plot_items(self._ctrl_proj_items)
+        with QtCore.QSignalBlocker(self.ctrl_mouse_box):
+            self.ctrl_mouse_box.clear()
+            self.ctrl_mouse_box.setEnabled(False)
+        with QtCore.QSignalBlocker(self.ctrl_entry_box):
+            self.ctrl_entry_box.clear()
+            self.ctrl_entry_box.setEnabled(False)
+        self.ctrl_equation_label.setText(message)
+        self.ctrl_equation_label.setToolTip("")
 
     def display(self, result: MultiInfusionResult) -> None:
         self.result = result
@@ -1094,6 +1388,7 @@ class InfusionMultiPanel(W.QWidget):
         self._render_within()
         self._render_across()
         self._render_across_qc(fit_y=True)
+        self._populate_control_fit_controls(result)
 
     def _sync_subtract_toggle(self, checked: bool, source: str) -> None:
         other = self.across_subtract_check if source == "within" else self.within_subtract_check
@@ -1219,7 +1514,12 @@ class InfusionMultiPanel(W.QWidget):
         if use_sub and not legend_notes:
             self.within_summary.setText(f"Mouse {mouse} has no paired '{p.reference_drug}' recording for subtraction.")
         else:
-            mode_txt = "Whole-sweep bleaching" if p.analysis_mode == "bleach" else "Multi-infusion epochs"
+            ctrl_suffix = ", affine" if p.control_scaling == "affine" else ""
+            mode_txt = (
+                f"Control double-exp ({p.reference_drug}{ctrl_suffix})"
+                if (p.analysis_mode == "bleach" and p.detrend_with_control)
+                else ("Whole-sweep bleaching" if p.analysis_mode == "bleach" else "Multi-infusion epochs")
+            )
             if p.smooth_s > 0.0:
                 trace_txt = (
                     f"Smoothed ({p.smooth_s:g} s)" if trace_mode == "smoothed"
@@ -1262,7 +1562,19 @@ class InfusionMultiPanel(W.QWidget):
             env_curve.setData(x, b.envelope, connect="finite")
             f0_curve.setData(x, b.predicted_f0, connect="finite")
             plot.legend.addItem(env_curve, f"{er.entry.mouse} · {er.entry.drug} env")
-            plot.legend.addItem(f0_curve, "Fitted F₀")
+            if b.control_detrended:
+                if "full-sweep double exp" in b.control_source:
+                    f0_label = "Control full-sweep F₀"
+                elif b.control_scale is not None:
+                    if b.control_scaling == "affine" and b.control_offset is not None:
+                        f0_label = f"Affine {result.params.reference_drug} F₀ ({b.control_scale:.3g}·B {b.control_offset:+.3g})"
+                    else:
+                        f0_label = f"Scaled {result.params.reference_drug} F₀ (×{b.control_scale:.3g})"
+                else:
+                    f0_label = f"Scaled {result.params.reference_drug} F₀"
+            else:
+                f0_label = "Fitted F₀"
+            plot.legend.addItem(f0_curve, f0_label)
             base_region.setRegion((b.fit_start_s - origin, b.fit_end_s - origin))
             base_region.show()
             edge_regions[0].setRegion((-origin, b.edge_margin_s - origin))
@@ -1408,8 +1720,16 @@ class InfusionMultiPanel(W.QWidget):
             self.across_main_plot.setXRange(min(x_mins), max(x_maxs), padding=0.01)
         _safe_fit_y(self.across_main_plot, y_arrays)
 
+        ctrl_suffix = ", affine" if p.control_scaling == "affine" else ""
+        ctrl_note = (
+            f"Control double-exp ({p.reference_drug}{ctrl_suffix}) | "
+            if (p.analysis_mode == "bleach" and p.detrend_with_control)
+            else ""
+        )
         warn_text = (" | " + " ".join(res.warnings[:3])) if res.warnings else ""
-        self.across_summary.setText((" | ".join(summary_parts) if summary_parts else "No visible drug cohorts.") + warn_text)
+        self.across_summary.setText(
+            ctrl_note + (" | ".join(summary_parts) if summary_parts else "No visible drug cohorts.") + warn_text
+        )
         self.across_summary.setToolTip("\n".join(res.warnings))
 
     def fit_within_view(self) -> None:
@@ -1420,3 +1740,241 @@ class InfusionMultiPanel(W.QWidget):
         if self.result is not None:
             self._render_across()
             self._render_across_qc(fit_y=True)
+
+    def fit_control_view(self) -> None:
+        if self.result is not None:
+            self._render_control_fit(fit_view=True)
+
+    def _control_entries_for_mouse(self, result: MultiInfusionResult, mouse: str) -> tuple[list[EntryResult], list[EntryResult]]:
+        """Return (control_entries, treatment_entries) for one mouse under control-bleaching mode."""
+        ctrls: list[EntryResult] = []
+        treats: list[EntryResult] = []
+        for er in result.entries:
+            if er.status != "included" or er.entry.mouse != mouse or er.bleach is None:
+                continue
+            if not er.bleach.control_detrended:
+                continue
+            if "full-sweep double exp" in er.bleach.control_source:
+                ctrls.append(er)
+            else:
+                treats.append(er)
+        return ctrls, treats
+
+    def _populate_control_fit_controls(self, result: MultiInfusionResult) -> None:
+        use_ctrl = result.params.analysis_mode == "bleach" and result.params.detrend_with_control
+        if not use_ctrl:
+            self._clear_control_fit_plots(
+                "Enable 'Detrend with control double exp' (Whole-sweep bleaching + Reference / Control drug) "
+                "and click Run comparison to inspect within-mouse Step 3 control fits and equations."
+            )
+            return
+
+        prev_mouse = self.ctrl_mouse_box.currentData()
+        with QtCore.QSignalBlocker(self.ctrl_mouse_box):
+            self.ctrl_mouse_box.clear()
+            for mouse in result.mice:
+                ctrls, treats = self._control_entries_for_mouse(result, mouse)
+                if not ctrls:
+                    continue
+                self.ctrl_mouse_box.addItem(
+                    f"{mouse} ({len(treats)} treatment{'s' if len(treats) != 1 else ''})",
+                    mouse,
+                )
+            idx = self.ctrl_mouse_box.findData(prev_mouse)
+            self.ctrl_mouse_box.setCurrentIndex(idx if idx >= 0 else 0)
+            self.ctrl_mouse_box.setEnabled(self.ctrl_mouse_box.count() > 0)
+
+        if self.ctrl_mouse_box.count() == 0:
+            self._clear_control_fit_plots("No included control-detrended sweeps found.")
+            return
+        self._ctrl_mouse_changed()
+
+    def _ctrl_mouse_changed(self) -> None:
+        res = self.result
+        if res is None:
+            return
+        mouse = self.ctrl_mouse_box.currentData()
+        if not mouse:
+            return
+        ctrls, treats = self._control_entries_for_mouse(res, mouse)
+        prev_eid = None
+        prev_data = self.ctrl_entry_box.currentData()
+        if isinstance(prev_data, EntryResult):
+            prev_eid = prev_data.entry.entry_id
+
+        with QtCore.QSignalBlocker(self.ctrl_entry_box):
+            self.ctrl_entry_box.clear()
+            for er in treats:
+                self.ctrl_entry_box.addItem(
+                    f"{er.entry.drug} · {er.entry.path.name} ({er.entry.sweep_name})",
+                    er,
+                )
+            if prev_eid is not None:
+                match = next(
+                    (i for i in range(self.ctrl_entry_box.count())
+                     if self.ctrl_entry_box.itemData(i).entry.entry_id == prev_eid),
+                    0,
+                )
+                self.ctrl_entry_box.setCurrentIndex(match)
+            self.ctrl_entry_box.setEnabled(self.ctrl_entry_box.count() > 0)
+        self._render_control_fit(fit_view=True)
+
+    def _render_control_fit(self, fit_view: bool = True) -> None:
+        res = self.result
+        if res is None or not (res.params.analysis_mode == "bleach" and res.params.detrend_with_control):
+            return
+        mouse = self.ctrl_mouse_box.currentData()
+        if not mouse:
+            return
+
+        self.ctrl_scatter_item.setData([], [])
+        self.ctrl_prop_line.setData([], [])
+        self.ctrl_aff_line.setData([], [])
+        self.ctrl_scatter_plot.legend.clear()
+        self.ctrl_proj_env.setData([], [])
+        self.ctrl_proj_prop.setData([], [])
+        self.ctrl_proj_aff.setData([], [])
+        self.ctrl_proj_plot.legend.clear()
+        self.ctrl_baseline_region.hide()
+        for r in self.ctrl_edge_regions:
+            r.hide()
+        _clear_plot_items(self._ctrl_proj_items)
+        self._ctrl_diag = None
+
+        ctrls, treats = self._control_entries_for_mouse(res, mouse)
+        ctrl_analyses = [c.bleach for c in ctrls if c.bleach is not None]
+        ref_label = res.params.reference_drug or "Control"
+
+        if not ctrl_analyses:
+            self.ctrl_equation_label.setText(f"Mouse {mouse} has no valid '{ref_label}' control sweep.")
+            return
+
+        treat_er = self.ctrl_entry_box.currentData()
+        if not isinstance(treat_er, EntryResult) or treat_er.bleach is None:
+            if len(ctrl_analyses) == 1:
+                c0 = ctrl_analyses[0]
+                ctrl_eq = format_double_exp_equation(
+                    c0.fit_params, c0.fit_start_s, units=c0.fp_units, r2=c0.fit_r2, first_infusion_s=c0.first_infusion_s
+                )
+            else:
+                ctrl_eq = f"B(t) = mean of {len(ctrl_analyses)} normalized {ref_label} full-sweep double-exp curves"
+            self.ctrl_equation_label.setText(
+                f"{mouse} · {ref_label}:  {ctrl_eq}\n"
+                f"No other treatment sweep for {mouse} yet — add a drug sweep to inspect Step 3 pre-infusion scaling."
+            )
+            return
+
+        try:
+            diag = compute_control_fit_diagnostic(
+                treat_er.bleach,
+                ctrl_analyses,
+                control_label=ref_label,
+                max_scatter_points=300,
+            )
+        except ValueError as exc:
+            self.ctrl_equation_label.setText(f"Step 3 diagnostic unavailable: {exc}")
+            return
+        self._ctrl_diag = diag
+
+        active_mode = res.params.control_scaling
+        compare_both = self.ctrl_compare_check.isChecked()
+        show_prop = compare_both or active_mode == "proportional"
+        show_aff = compare_both or active_mode == "affine"
+
+        # Equation card text
+        base_dur_min = (diag.fit_end_s - diag.fit_start_s) / 60.0
+        prop_tag = " [Active]" if active_mode == "proportional" else ""
+        aff_tag = " [Active]" if active_mode == "affine" else ""
+        eq_lines = [
+            f"{mouse} · {ref_label} (0–{ctrl_analyses[0].duration_s / 60.0:.1f} min):  {diag.control_equation}",
+            f"Proportional{prop_tag}:  {diag.prop_equation}",
+            f"Constrained affine{aff_tag}:  {diag.affine_equation}",
+            f"Fitted on {treat_er.entry.drug} pre-infusion [{diag.fit_start_s:.1f}–{diag.fit_end_s:.1f} s, {base_dur_min:.1f} min, "
+            f"{diag.n_base_samples:,} samples]  |  ΔF/F₀(t) = 100 · (F(t) − F₀(t)) / F₀(t) (%)",
+        ]
+        self.ctrl_equation_label.setText("\n".join(eq_lines))
+        self.ctrl_equation_label.setToolTip("\n".join(eq_lines))
+
+        # Step 3 scatter plot: time-graded brushes from early (light slate) -> late near infusion (deep navy)
+        n_pts = len(diag.scatter_x)
+        brushes = []
+        for idx in range(n_pts):
+            frac = idx / max(1, n_pts - 1)
+            r = int(round(145 - 115 * frac))
+            g = int(round(168 - 112 * frac))
+            b_col = int(round(186 - 108 * frac))
+            brushes.append(pg.mkBrush(r, g, b_col, 175))
+        self.ctrl_scatter_item.setData(x=diag.scatter_x, y=diag.scatter_y, brush=brushes)
+        self.ctrl_scatter_plot.legend.addItem(
+            self.ctrl_scatter_item,
+            f"{treat_er.entry.drug} pre ({n_pts} bins, early→inf)",
+        )
+
+        prop_pen = pg.mkPen(
+            "#1c7585",
+            width=2.4 if active_mode == "proportional" else 1.7,
+            style=QtCore.Qt.PenStyle.SolidLine if active_mode == "proportional" else QtCore.Qt.PenStyle.DashLine,
+        )
+        aff_pen = pg.mkPen(
+            "#c86d1f",
+            width=2.4 if active_mode == "affine" else 1.7,
+            style=QtCore.Qt.PenStyle.SolidLine if active_mode == "affine" else QtCore.Qt.PenStyle.DashLine,
+        )
+        self.ctrl_prop_line.setPen(prop_pen)
+        self.ctrl_aff_line.setPen(aff_pen)
+
+        scatter_y_arrays: list[np.ndarray] = [diag.scatter_y]
+        if show_prop:
+            y_p = diag.prop_scale * diag.line_x
+            self.ctrl_prop_line.setData(diag.line_x, y_p)
+            self.ctrl_scatter_plot.legend.addItem(
+                self.ctrl_prop_line,
+                f"Proportional{prop_tag}: {diag.prop_scale:.3g}·B (R²={diag.prop_r2:.3f})",
+            )
+            scatter_y_arrays.append(y_p)
+        if show_aff:
+            y_a = diag.aff_scale * diag.line_x + diag.aff_offset
+            self.ctrl_aff_line.setData(diag.line_x, y_a)
+            sign_c = "+" if diag.aff_offset >= 0.0 else "−"
+            self.ctrl_scatter_plot.legend.addItem(
+                self.ctrl_aff_line,
+                f"Affine{aff_tag}: {diag.aff_scale:.3g}·B {sign_c} {abs(diag.aff_offset):.3g} (R²={diag.aff_r2:.3f})",
+            )
+            scatter_y_arrays.append(y_a)
+
+        self.ctrl_scatter_plot.setLabel("bottom", diag.x_label)
+        self.ctrl_scatter_plot.setLabel("left", f"{treat_er.entry.drug} FP env", units=diag.fp_units)
+        if fit_view:
+            self.ctrl_scatter_plot.setXRange(float(diag.line_x[0]), float(diag.line_x[1]), padding=0.04)
+            _safe_fit_y(self.ctrl_scatter_plot, scatter_y_arrays)
+
+        # Bottom plot: Full-sweep baseline projection (Proportional vs Constrained Affine)
+        b_obj = treat_er.bleach
+        origin = b_obj.time_origin_s
+        self.ctrl_proj_env.setData(diag.rel_time_s, diag.envelope, connect="finite")
+        self.ctrl_proj_plot.legend.addItem(self.ctrl_proj_env, f"{mouse} · {treat_er.entry.drug} env")
+
+        self.ctrl_proj_prop.setPen(prop_pen)
+        self.ctrl_proj_aff.setPen(aff_pen)
+        interior = (b_obj.time_s >= b_obj.edge_margin_s) & (b_obj.time_s <= b_obj.duration_s - b_obj.edge_margin_s)
+        proj_y_arrays: list[np.ndarray] = [diag.envelope[interior]]
+        if show_prop:
+            self.ctrl_proj_prop.setData(diag.rel_time_s, diag.f0_prop, connect="finite")
+            self.ctrl_proj_plot.legend.addItem(self.ctrl_proj_prop, f"Proportional F₀{prop_tag}")
+            proj_y_arrays.append(diag.f0_prop[interior])
+        if show_aff:
+            self.ctrl_proj_aff.setData(diag.rel_time_s, diag.f0_affine, connect="finite")
+            self.ctrl_proj_plot.legend.addItem(self.ctrl_proj_aff, f"Affine F₀{aff_tag}")
+            proj_y_arrays.append(diag.f0_affine[interior])
+
+        self.ctrl_baseline_region.setRegion((b_obj.fit_start_s - origin, b_obj.fit_end_s - origin))
+        self.ctrl_baseline_region.show()
+        self.ctrl_edge_regions[0].setRegion((-origin, b_obj.edge_margin_s - origin))
+        self.ctrl_edge_regions[0].show()
+        self.ctrl_edge_regions[1].setRegion((b_obj.duration_s - b_obj.edge_margin_s - origin, b_obj.duration_s - origin))
+        self.ctrl_edge_regions[1].show()
+        _add_syringe_markers(self.ctrl_proj_plot, b_obj.syringe_intervals, origin, self._ctrl_proj_items)
+        self.ctrl_proj_plot.setLabel("left", "FP env", units=diag.fp_units)
+        if fit_view and len(diag.rel_time_s):
+            self.ctrl_proj_plot.setXRange(float(diag.rel_time_s[0]), float(diag.rel_time_s[-1]), padding=0.01)
+            _safe_fit_y(self.ctrl_proj_plot, proj_y_arrays)

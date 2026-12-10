@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass, replace
 
 import numpy as np
 
-from .data import Recording, Sweep, read_infusion_channels
+from .data import Recording, Sweep, read_infusion_channels, read_infusion_ttl_channels
 from .epochs import (
     BASELINE_METHOD,
     Average,
@@ -15,7 +15,7 @@ from .epochs import (
     fit_epoch,
 )
 from .pipeline import Preview
-from .processing import Parameters, Processed, checkpoint, demodulate
+from .processing import Parameters, Processed, checkpoint, demodulate, extract_interleaved_ttl, uses_ao_schedule
 
 CONDITIONS = (("drug", "Drug", "#ad4057"), ("sham", "Sham", "#1c7585"))
 INFUSION_BASELINE_MODES = (
@@ -203,17 +203,55 @@ def fit_infusion_epoch(processed: Processed, relative: np.ndarray, onset: float,
 
 def load_infusion_sweep(recording: Recording, sweep: Sweep, processing: Parameters, fp_color: str,
                         cancel=None, progress=lambda _: None, progress_label: str = "sham") -> InfusionSweep:
-    """Read and demodulate the selected FP and syringe channels for a single infusion sweep."""
+    """Read and extract the selected FP and syringe channels for a single infusion sweep."""
     if fp_color not in ("red", "green"):
         raise ValueError("Unknown infusion FP color.")
     checkpoint(cancel)
     green = fp_color == "green"
     position = processing.green_channel if green else processing.fp_channel
     syringe = processing.syringe_channel
+    if processing.processing_mode == "interleaved_ttl":
+        ttl_pos = processing.green_ttl_channel if green else processing.red_ttl_channel
+        dual_mask = processing.red_enabled and processing.green_enabled
+        partner_fp = processing.fp_channel if green else processing.green_channel
+        other_ttl_pos = (
+            (processing.red_ttl_channel if green else processing.green_ttl_channel)
+            if dual_mask else None
+        )
+        other_uses_sched = dual_mask and uses_ao_schedule(partner_fp, other_ttl_pos or 0)
+        other_delay = (
+            ((processing.red_ttl_delay_ms if green else processing.green_ttl_delay_ms),)
+            if other_uses_sched else ()
+        )
+        sweep_params = replace(
+            processing,
+            red_enabled=(not green or dual_mask),
+            green_enabled=(green or dual_mask),
+        )
+        sweep_params.validate(recording.fs)
+        progress(f"Reading {progress_label} FP and syringe channels…")
+        values, ttl, other_ttl, intervals, warnings = read_infusion_ttl_channels(
+            recording, sweep, position, None if uses_ao_schedule(position, ttl_pos) else ttl_pos, syringe,
+            processing.pulse_threshold_v,
+            other_ttl_position=(other_ttl_pos if (dual_mask and not other_uses_sched) else None),
+            cancel=cancel,
+        )
+        other_ttls = (other_ttl,) if other_ttl is not None else ()
+        fp = extract_interleaved_ttl(
+            values, ttl, recording.fs, sweep_params,
+            color=fp_color, other_ttls=other_ttls, other_delays_ms=other_delay,
+            cancel=cancel, progress=progress,
+        )
+        del values, ttl, other_ttl
+        if fp.ttl_info and fp.ttl_info.warnings:
+            warnings = [*warnings, *fp.ttl_info.warnings]
+        return InfusionSweep(recording, sweep, fp, intervals, position, syringe, warnings)
+
     sweep_params = replace(
         processing,
         carrier_hz=processing.green_carrier_hz if green else processing.carrier_hz,
         fp_channel=position,
+        red_enabled=True,
         green_enabled=False,
     )
     sweep_params.validate(recording.fs)
@@ -227,7 +265,7 @@ def load_infusion_sweep(recording: Recording, sweep: Sweep, processing: Paramete
 
 
 class ShamSweepCache:
-    """Single-entry bounded cache for the most recently demodulated sham infusion sweep."""
+    """Single-entry bounded cache for the most recently processed sham infusion sweep."""
 
     def __init__(self):
         self._key = None
@@ -245,15 +283,34 @@ class ShamSweepCache:
             stamp = (stat.st_size, stat.st_mtime_ns)
         except OSError:
             stamp = None
+        ttl_key = (
+            (
+                processing.red_enabled,
+                processing.green_enabled,
+                processing.red_ttl_channel,
+                processing.green_ttl_channel,
+                processing.ttl_period_ms,
+                processing.ttl_pulse_ms,
+                processing.green_ttl_delay_ms,
+                processing.red_ttl_delay_ms,
+                processing.ttl_threshold_v,
+                processing.ttl_skip_ms,
+                processing.ttl_avg_ms,
+                processing.ttl_dark_skip_ms,
+                processing.ttl_dark_avg_ms,
+                processing.ttl_subtract_dark,
+            )
+            if processing.processing_mode == "interleaved_ttl"
+            else (carrier_hz, processing.lowpass_hz, processing.output_hz)
+        )
         key = (
             str(recording.path),
             stamp,
             sweep.name,
             fp_color,
             position,
-            carrier_hz,
-            processing.lowpass_hz,
-            processing.output_hz,
+            processing.processing_mode,
+            ttl_key,
             processing.syringe_channel,
             processing.pulse_threshold_v,
         )
@@ -278,7 +335,8 @@ def compare_infusions(preview: Preview, params: InfusionParameters,
     green = params.fp_color == "green"
     fp = preview.green_processed if green else preview.processed
     if fp is None:
-        raise ValueError("Enable Process green FP and apply the parameters before comparing green infusions.")
+        color_label = "Green FP" if green else "Red FP"
+        raise ValueError(f"Enable {color_label} and apply the parameters before comparing {params.fp_color} infusions.")
     position = processing.green_channel if green else processing.fp_channel
     syringe = processing.syringe_channel
     sources = {"drug": InfusionSweep(raw.recording, raw.sweep, fp, raw.syringe_intervals,

@@ -26,8 +26,13 @@ from .infusion_bleach import (
     BLEACH_MODELS,
     BLEACH_SIGNALS,
     BASELINE_WINDOW_MODES,
+    CONTROL_SCALING_DESCRIPTIONS,
+    CONTROL_SCALING_LABELS,
+    CONTROL_SCALING_MODES,
     InfusionBleachAnalysis,
     InfusionBleachParameters,
+    _apply_control_bleach_to_sweep,
+    _fit_full_sweep_control_bleach,
     _fit_sweep_bleach,
     _interp_masked,
     smooth_trace,
@@ -41,7 +46,7 @@ from .infusions import (
     analyze_infusions,
     load_infusion_sweep,
 )
-from .processing import Cancelled, Parameters, checkpoint
+from .processing import Cancelled, Parameters, TTLDiagnostics, checkpoint
 
 DRUG_PALETTE = (
     "#1c7585",  # teal (reserved for reference / vehicle when available)
@@ -188,6 +193,8 @@ class MultiInfusionParameters:
     epoch_post_s: float = 240.0
     epoch_mode: str = "per_infusion"
     reference_drug: str = ""
+    detrend_with_control: bool = False
+    control_scaling: str = "proportional"
     show_subtracted: bool = False
     show_individual_mice: bool = True
     trace_display: str = "smoothed"
@@ -223,8 +230,10 @@ class MultiInfusionParameters:
             raise ValueError("Epoch windows must be between 0.01 and 7200 seconds.")
         if self.epoch_mode not in {k for k, _ in INFUSION_EPOCH_MODES}:
             raise ValueError("Unknown infusion epoch mode.")
-        if type(self.show_subtracted) is not bool or type(self.show_individual_mice) is not bool:
+        if type(self.detrend_with_control) is not bool or type(self.show_subtracted) is not bool or type(self.show_individual_mice) is not bool:
             raise ValueError("Display flags must be boolean.")
+        if self.control_scaling not in CONTROL_SCALING_LABELS:
+            raise ValueError(f"Unknown control scaling mode: {self.control_scaling}")
         if self.trace_display not in {k for k, _ in TRACE_DISPLAY_MODES}:
             raise ValueError(f"Unknown trace display mode: {self.trace_display}")
 
@@ -249,15 +258,34 @@ class MultiSweepCache:
             stamp = (stat.st_size, stat.st_mtime_ns)
         except OSError:
             stamp = None
+        mode_key = (
+            (
+                processing.red_enabled,
+                processing.green_enabled,
+                processing.red_ttl_channel,
+                processing.green_ttl_channel,
+                processing.ttl_period_ms,
+                processing.ttl_pulse_ms,
+                processing.green_ttl_delay_ms,
+                processing.red_ttl_delay_ms,
+                processing.ttl_threshold_v,
+                processing.ttl_skip_ms,
+                processing.ttl_avg_ms,
+                processing.ttl_dark_skip_ms,
+                processing.ttl_dark_avg_ms,
+                processing.ttl_subtract_dark,
+            )
+            if processing.processing_mode == "interleaved_ttl"
+            else (carrier_hz, processing.lowpass_hz, processing.output_hz)
+        )
         return (
             str(recording.path.resolve()),
             stamp,
             sweep.name,
             fp_color,
             position,
-            carrier_hz,
-            processing.lowpass_hz,
-            processing.output_hz,
+            processing.processing_mode,
+            mode_key,
             processing.syringe_channel,
             processing.pulse_threshold_v,
         )
@@ -323,6 +351,7 @@ class EntryResult:
     bleach: InfusionBleachAnalysis | None = None
     epoch_condition: InfusionCondition | None = None
     epoch_z: Average | None = None
+    ttl_info: TTLDiagnostics | None = None
 
     def display_values(self, signal: str) -> np.ndarray:
         return self.z_score if signal == "z" else self.dff
@@ -336,6 +365,16 @@ class EntryResult:
         if self.status != "included":
             return f"Excluded: {self.error}" if self.error else "Excluded"
         if self.bleach is not None and self.first_infusion_s is not None:
+            if self.bleach.control_detrended:
+                if "full-sweep double exp" in self.bleach.control_source:
+                    return f"Included · Ctrl fit · 1st: {self.first_infusion_s:.1f} s"
+                if self.bleach.control_scale is not None:
+                    if self.bleach.control_scaling == "affine" and self.bleach.control_offset is not None:
+                        return (
+                            f"Included · Ctrl {self.bleach.control_scale:.3g}B{self.bleach.control_offset:+.2g} "
+                            f"· 1st: {self.first_infusion_s:.1f} s"
+                        )
+                    return f"Included · Ctrl ×{self.bleach.control_scale:.3g} · 1st: {self.first_infusion_s:.1f} s"
             return f"Included · 1st: {self.first_infusion_s:.1f} s"
         if self.epoch_condition is not None:
             n_inc = len(self.epoch_condition.dff.numbers)
@@ -447,6 +486,8 @@ class MultiInfusionResult:
                     "z_included_events": list(er.epoch_z.numbers) if er.epoch_z is not None else [],
                     "events": er.epoch_condition.events,
                 }
+            if er.ttl_info is not None:
+                item["ttl_diagnostics"] = er.ttl_info.metadata()
             entry_meta.append(item)
 
         def _summary_meta(groups: dict[str, DrugGroupSummary]) -> dict:
@@ -466,11 +507,33 @@ class MultiInfusionResult:
                 }
             return out
 
+        use_ctrl_bleach = self.params.analysis_mode == "bleach" and self.params.detrend_with_control
+        ctrl_is_affine = use_ctrl_bleach and self.params.control_scaling == "affine"
         return {
             "parameters": asdict(self.params),
             "processing": asdict(self.processing),
-            "model_label": BLEACH_MODEL_LABELS[self.params.model],
-            "model_description": BLEACH_MODEL_DESCRIPTIONS[self.params.model],
+            "model_label": (
+                f"Control full-sweep Double exp + offset ({self.params.reference_drug}, constrained affine)"
+                if ctrl_is_affine
+                else (
+                    f"Control full-sweep Double exp + offset ({self.params.reference_drug})"
+                    if use_ctrl_bleach
+                    else BLEACH_MODEL_LABELS[self.params.model]
+                )
+            ),
+            "model_description": (
+                "Full-sweep non-increasing bi-exponential fitted on each mouse's Reference / Control sweep(s), "
+                "aligned on infusion-relative time (t - t_1st_infusion), and fitted via constrained affine scaling "
+                "F0(t) = a * B(t) + c (a >= 0, asymptote >= 0) on each treatment sweep's pre-infusion baseline."
+                if ctrl_is_affine
+                else (
+                    "Full-sweep non-increasing bi-exponential fitted on each mouse's Reference / Control sweep(s), "
+                    "aligned on infusion-relative time (t - t_1st_infusion), and proportionally scaled to each treatment "
+                    "sweep's pre-infusion baseline."
+                    if use_ctrl_bleach
+                    else BLEACH_MODEL_DESCRIPTIONS[self.params.model]
+                )
+            ),
             "dff_formula": DFF_FORMULA,
             "alignment_reference": "First usable WaveSurfer syringe rising edge = 0 s"
             if self.params.analysis_mode == "bleach"
@@ -898,6 +961,47 @@ def _summarize_drug_group(
     )
 
 
+def _bleach_entry_result(
+    clean_entry: InfusionEntry,
+    fsize: int | None,
+    fmtime: int | None,
+    rec: Recording,
+    inf_sweep: InfusionSweep,
+    bleach_res: InfusionBleachAnalysis,
+) -> EntryResult:
+    if bleach_res.first_infusion_s is None:
+        raise ValueError("No usable syringe rising edge; infusion onset alignment unavailable.")
+    rel_t = bleach_res.time_s - bleach_res.first_infusion_s
+    edge = (bleach_res.time_s < bleach_res.edge_margin_s) | (
+        bleach_res.time_s > bleach_res.duration_s - bleach_res.edge_margin_s
+    )
+    return EntryResult(
+        entry=clean_entry,
+        status="included",
+        warnings=list(bleach_res.warnings),
+        file_size=fsize,
+        file_mtime_ns=fmtime,
+        acquisition_rate_hz=rec.fs,
+        output_hz=bleach_res.output_hz,
+        fp_channel=bleach_res.fp_channel,
+        fp_units=bleach_res.fp_units,
+        syringe_channel=bleach_res.syringe_channel,
+        duration_s=bleach_res.duration_s,
+        edge_margin_s=bleach_res.edge_margin_s,
+        first_infusion_s=bleach_res.first_infusion_s,
+        syringe_intervals=bleach_res.syringe_intervals.copy(),
+        rel_time_s=rel_t,
+        dff=bleach_res.dff,
+        z_score=bleach_res.z_score,
+        z_status=bleach_res.z_status,
+        smoothed_dff=bleach_res.smoothed_dff,
+        smoothed_z=bleach_res.smoothed_z,
+        filter_edge=edge,
+        bleach=bleach_res,
+        ttl_info=inf_sweep.fp.ttl_info,
+    )
+
+
 def compute_multi_infusions(
     entries: list[InfusionEntry],
     processing: Parameters,
@@ -915,10 +1019,24 @@ def compute_multi_infusions(
     if not enabled_entries:
         raise ValueError("Add and enable at least one H5 recording before running the comparison.")
 
+    use_ctrl_bleach = params.analysis_mode == "bleach" and params.detrend_with_control
+    effective_ctrl: str | None = None
+    if use_ctrl_bleach:
+        ref_drug = params.reference_drug.strip()
+        if not ref_drug:
+            raise ValueError(
+                "Select a Reference / Control drug (e.g., Saline) to detrend with the control double-exponential bleaching curve."
+            )
+        enabled_drugs = [e.drug.strip() for e in enabled_entries if e.drug.strip()]
+        effective_ctrl = next((d for d in enabled_drugs if d == ref_drug), None)
+        if effective_ctrl is None:
+            effective_ctrl = next((d for d in enabled_drugs if d.casefold() == ref_drug.casefold()), None)
+        if effective_ctrl is None:
+            raise ValueError(f"No enabled recordings found for Reference / Control drug '{ref_drug}'.")
+
     rec_map: dict[Path, Recording] = {p.resolve(): r for p, r in (recordings or {}).items()}
-    entry_results: list[EntryResult] = []
     bleach_params = InfusionBleachParameters(
-        model=params.model,
+        model="exp2_offset" if use_ctrl_bleach else params.model,
         baseline_window=params.baseline_window,
         baseline_start_s=params.baseline_start_s,
         baseline_end_s=params.baseline_end_s,
@@ -928,26 +1046,29 @@ def compute_multi_infusions(
         smooth_s=params.smooth_s,
     )
 
+    results_by_index: dict[int, EntryResult] = {}
+    loaded_items: dict[int, tuple[InfusionEntry, int | None, int | None, Recording, InfusionSweep]] = {}
+
     enabled_total = len(enabled_entries)
     enabled_idx = 0
-    for entry in entries:
+    for idx, entry in enumerate(entries):
         checkpoint(cancel)
         fsize, fmtime = _safe_stat(entry.path)
         if not entry.enabled:
-            entry_results.append(EntryResult(entry=entry, status="disabled", file_size=fsize, file_mtime_ns=fmtime))
+            results_by_index[idx] = EntryResult(entry=entry, status="disabled", file_size=fsize, file_mtime_ns=fmtime)
             continue
 
         enabled_idx += 1
         mouse = entry.mouse.strip()
         drug = entry.drug.strip()
         if not mouse or not drug:
-            entry_results.append(EntryResult(
+            results_by_index[idx] = EntryResult(
                 entry=entry,
                 status="excluded",
                 error="Mouse ID and Drug label are required.",
                 file_size=fsize,
                 file_mtime_ns=fmtime,
-            ))
+            )
             continue
         clean_entry = replace(entry, mouse=mouse, drug=drug)
 
@@ -970,7 +1091,9 @@ def compute_multi_infusions(
             )
             checkpoint(cancel)
 
-            if params.analysis_mode == "bleach":
+            if use_ctrl_bleach:
+                loaded_items[idx] = (clean_entry, fsize, fmtime, rec, inf_sweep)
+            elif params.analysis_mode == "bleach":
                 bleach_res = _fit_sweep_bleach(
                     source_h5=inf_sweep.recording.path,
                     sweep_name=inf_sweep.sweep.name,
@@ -986,36 +1109,7 @@ def compute_multi_infusions(
                     progress=progress,
                     condition_label=f"{mouse} · {drug}",
                 )
-                if bleach_res.first_infusion_s is None:
-                    raise ValueError("No usable syringe rising edge; infusion onset alignment unavailable.")
-                rel_t = bleach_res.time_s - bleach_res.first_infusion_s
-                edge = (bleach_res.time_s < bleach_res.edge_margin_s) | (
-                    bleach_res.time_s > bleach_res.duration_s - bleach_res.edge_margin_s
-                )
-                entry_results.append(EntryResult(
-                    entry=clean_entry,
-                    status="included",
-                    warnings=list(bleach_res.warnings),
-                    file_size=fsize,
-                    file_mtime_ns=fmtime,
-                    acquisition_rate_hz=rec.fs,
-                    output_hz=bleach_res.output_hz,
-                    fp_channel=bleach_res.fp_channel,
-                    fp_units=bleach_res.fp_units,
-                    syringe_channel=bleach_res.syringe_channel,
-                    duration_s=bleach_res.duration_s,
-                    edge_margin_s=bleach_res.edge_margin_s,
-                    first_infusion_s=bleach_res.first_infusion_s,
-                    syringe_intervals=bleach_res.syringe_intervals.copy(),
-                    rel_time_s=rel_t,
-                    dff=bleach_res.dff,
-                    z_score=bleach_res.z_score,
-                    z_status=bleach_res.z_status,
-                    smoothed_dff=bleach_res.smoothed_dff,
-                    smoothed_z=bleach_res.smoothed_z,
-                    filter_edge=edge,
-                    bleach=bleach_res,
-                ))
+                results_by_index[idx] = _bleach_entry_result(clean_entry, fsize, fmtime, rec, inf_sweep, bleach_res)
             else:
                 progress(f"Fitting epochs {enabled_idx}/{enabled_total}: {mouse} · {drug}…")
                 rel_grid = epoch_grid(
@@ -1059,7 +1153,7 @@ def compute_multi_infusions(
                 ep_warnings = list(inf_sweep.warnings)
                 if params.signal == "z" and z_status != "included":
                     ep_warnings.append("Pre-onset ΔF/F₀ variance is zero; Z-score is unavailable.")
-                entry_results.append(EntryResult(
+                results_by_index[idx] = EntryResult(
                     entry=clean_entry,
                     status="included",
                     warnings=ep_warnings,
@@ -1083,17 +1177,103 @@ def compute_multi_infusions(
                     filter_edge=np.zeros(len(rel_grid), dtype=bool),
                     epoch_condition=cond,
                     epoch_z=epoch_z,
-                ))
+                    ttl_info=inf_sweep.fp.ttl_info,
+                )
         except Cancelled:
             raise
         except (OSError, ValueError, KeyError) as exc:
-            entry_results.append(EntryResult(
+            results_by_index[idx] = EntryResult(
                 entry=clean_entry,
                 status="excluded",
                 error=str(exc),
                 file_size=fsize,
                 file_mtime_ns=fmtime,
-            ))
+            )
+
+    if use_ctrl_bleach:
+        assert effective_ctrl is not None
+        mouse_controls: dict[str, list[InfusionBleachAnalysis]] = {}
+        # Pass 2: fit full-sweep Double exp + offset on every control sweep
+        for idx, (clean_entry, fsize, fmtime, rec, inf_sweep) in loaded_items.items():
+            if clean_entry.drug != effective_ctrl:
+                continue
+            checkpoint(cancel)
+            try:
+                bleach_res = _fit_full_sweep_control_bleach(
+                    source_h5=inf_sweep.recording.path,
+                    sweep_name=inf_sweep.sweep.name,
+                    processed=inf_sweep.fp,
+                    duration=inf_sweep.duration,
+                    fp_position=inf_sweep.fp_position,
+                    fp_units=inf_sweep.units,
+                    syringe_position=inf_sweep.syringe_position,
+                    syringe_intervals=inf_sweep.intervals,
+                    raw_warnings=inf_sweep.warnings,
+                    params=bleach_params,
+                    cancel=cancel,
+                    progress=progress,
+                    condition_label=f"{clean_entry.mouse} · {clean_entry.drug}",
+                )
+                results_by_index[idx] = _bleach_entry_result(clean_entry, fsize, fmtime, rec, inf_sweep, bleach_res)
+                mouse_controls.setdefault(clean_entry.mouse, []).append(bleach_res)
+            except Cancelled:
+                raise
+            except (OSError, ValueError, KeyError) as exc:
+                results_by_index[idx] = EntryResult(
+                    entry=clean_entry,
+                    status="excluded",
+                    error=str(exc),
+                    file_size=fsize,
+                    file_mtime_ns=fmtime,
+                )
+
+        # Pass 3: transfer & proportionally scale each mouse's control curve to other treatments
+        for idx, (clean_entry, fsize, fmtime, rec, inf_sweep) in loaded_items.items():
+            if clean_entry.drug == effective_ctrl:
+                continue
+            checkpoint(cancel)
+            ctrls = mouse_controls.get(clean_entry.mouse)
+            if not ctrls:
+                results_by_index[idx] = EntryResult(
+                    entry=clean_entry,
+                    status="excluded",
+                    error=f"Missing valid '{effective_ctrl}' control sweep for mouse '{clean_entry.mouse}'.",
+                    file_size=fsize,
+                    file_mtime_ns=fmtime,
+                )
+                continue
+            try:
+                bleach_res = _apply_control_bleach_to_sweep(
+                    source_h5=inf_sweep.recording.path,
+                    sweep_name=inf_sweep.sweep.name,
+                    processed=inf_sweep.fp,
+                    duration=inf_sweep.duration,
+                    fp_position=inf_sweep.fp_position,
+                    fp_units=inf_sweep.units,
+                    syringe_position=inf_sweep.syringe_position,
+                    syringe_intervals=inf_sweep.intervals,
+                    raw_warnings=inf_sweep.warnings,
+                    params=bleach_params,
+                    control_analyses=ctrls,
+                    control_label=f"{clean_entry.mouse} · {effective_ctrl}",
+                    control_scaling=params.control_scaling,
+                    cancel=cancel,
+                    progress=progress,
+                    condition_label=f"{clean_entry.mouse} · {clean_entry.drug}",
+                )
+                results_by_index[idx] = _bleach_entry_result(clean_entry, fsize, fmtime, rec, inf_sweep, bleach_res)
+            except Cancelled:
+                raise
+            except (OSError, ValueError, KeyError) as exc:
+                results_by_index[idx] = EntryResult(
+                    entry=clean_entry,
+                    status="excluded",
+                    error=str(exc),
+                    file_size=fsize,
+                    file_mtime_ns=fmtime,
+                )
+
+    entry_results = [results_by_index[i] for i in range(len(entries))]
 
     included_entries = [er for er in entry_results if er.status == "included"]
     if not included_entries:
@@ -1225,11 +1405,14 @@ def load_dataset(path: Path) -> tuple[list[InfusionEntry], MultiInfusionParamete
     known_proc = {f.name for f in fields(Parameters)}
     proc_dict = {k: v for k, v in raw.get("processing", {}).items() if k in known_proc}
     processing = Parameters(**proc_dict)
-    validation_fs = max(
-        20000.0,
-        processing.output_hz,
-        2.0 * (max(processing.carrier_hz, processing.green_carrier_hz) + processing.lowpass_hz) + 1.0,
-    )
+    if processing.processing_mode == "interleaved_ttl":
+        validation_fs = max(20000.0, 2000.0 / max(processing.ttl_avg_ms, 0.05))
+    else:
+        validation_fs = max(
+            20000.0,
+            processing.output_hz,
+            2.0 * (max(processing.carrier_hz, processing.green_carrier_hz) + processing.lowpass_hz) + 1.0,
+        )
     processing.validate(validation_fs)
 
     warnings: list[str] = []

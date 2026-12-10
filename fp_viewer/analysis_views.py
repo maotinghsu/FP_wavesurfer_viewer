@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from typing import Sequence
 
 import numpy as np
 from PySide6 import QtCore, QtWidgets as W
@@ -10,6 +11,12 @@ import pyqtgraph as pg
 
 from .channels import channel_label, read_channel_traces
 from .epochs import BASELINE_MODES
+from .gonogo import (
+    GONOGO_CATEGORIES,
+    GONOGO_LAYOUT_MODES,
+    GoNoGoAnalysis,
+    GoNoGoParameters,
+)
 from .infusions import CONDITIONS, INFUSION_BASELINE_MODES, INFUSION_EPOCH_MODES, InfusionParameters
 from .infusion_bleach import (BASELINE_WINDOW_MODES, BLEACH_MODELS, BLEACH_SIGNALS,
                               TIME_AXIS_MODES, InfusionBleachAnalysis, InfusionBleachComparison,
@@ -124,6 +131,14 @@ class RewardPanel(W.QWidget):
         result.validate()
         return result
 
+    def set_sweep_bleach_active(self, active: bool) -> None:
+        self.baseline_mode.setEnabled(not active)
+        self.baseline_mode.setToolTip(
+            "Whole-sweep exponential bleach detrending is enabled in Processing; events use constant "
+            "pre-event mean baseline (0%). Uncheck 'Exp bleach detrend (events)' to use per-trial baseline fitting."
+            if active else ""
+        )
+
     def clear(self, message="Load a recording to calculate reward-triggered responses."):
         for curve in (self.mean_curve, self.lower, self.upper):
             curve.setData([], [])
@@ -155,7 +170,11 @@ class RewardPanel(W.QWidget):
         self.fp_plot.setXRange(-result.params.pre_s, result.params.post_s, padding=0)
         self.fp_plot.enableAutoRange(axis="y", enable=True)
         self.lick_plot.setYRange(0, max(1, int(np.max(result.lick_counts, initial=0))) * 1.15, padding=0)
-        qc_excl_fp = sum(bool(t.get("qc_excluded")) and t.get("auto_fp_status") == "included" for t in result.trials)
+        qc_excl_fp = sum(
+            bool(t.get("qc_excluded"))
+            and (t.get("auto_z_status") if result.z is not None else t.get("auto_fp_status")) == "included"
+            for t in result.trials
+        )
         qc_note = f" ({qc_excl_fp} by QC)." if qc_excl_fp else "."
         self.summary.setText(f"{result.source_label}. {total - included} FP trials excluded{qc_note} " + result.message)
         self.summary.setToolTip(exclusion_summary(result.trials, result.z is not None))
@@ -179,6 +198,11 @@ class LickPanel(W.QWidget):
         self.pre = number(params.pre_s, .01, 3600, " s")
         self.post = number(params.post_s, .01, 3600, " s")
         self.quiet = number(params.quiet_s, .01, 3600, " s")
+        self.signal = W.QComboBox()
+        for label, value in (("ΔF/F₀ (%)", "dff"), ("Z-score", "z")):
+            self.signal.addItem(label, value)
+        self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
+        self.signal.currentIndexChanged.connect(lambda *_: self.changed.emit())
         for control in (self.pre, self.post, self.quiet):
             control.setMinimumWidth(62)
             control.valueChanged.connect(lambda *_: self.changed.emit())
@@ -188,10 +212,12 @@ class LickPanel(W.QWidget):
         form.addWidget(self.post, 0, 3)
         form.addWidget(W.QLabel("Quiet"), 1, 0)
         form.addWidget(self.quiet, 1, 1)
+        form.addWidget(W.QLabel("Display"), 1, 2)
+        form.addWidget(self.signal, 1, 3)
         self.apply_button = W.QPushButton("Update lick")
         self.apply_button.setToolTip("Recalculate lick-aligned FP averages")
         self.apply_button.clicked.connect(self.requested.emit)
-        form.addWidget(self.apply_button, 1, 2, 1, 2)
+        form.addWidget(self.apply_button, 2, 0, 1, 4)
         for col in (1, 3):
             form.setColumnStretch(col, 1)
         layout.addWidget(self.controls)
@@ -225,7 +251,7 @@ class LickPanel(W.QWidget):
         self.clear()
 
     def parameters(self) -> LickParameters:
-        return LickParameters(self.pre.value(), self.post.value(), self.quiet.value())
+        return LickParameters(self.pre.value(), self.post.value(), self.quiet.value(), self.signal.currentData())
 
     def clear(self, message="Load a recording to calculate lick-aligned FP."):
         for key, title, _ in LICK_GROUPS:
@@ -237,7 +263,7 @@ class LickPanel(W.QWidget):
 
     def display(self, result: LickAnalysis):
         messages = []
-        signal = "FP z-score" if result.reward_params.signal == "z" else "ΔF/F₀ (%)"
+        signal = "FP z-score" if result.params.signal == "z" else "ΔF/F₀ (%)"
         for key, title, _ in LICK_GROUPS:
             group = result.groups[key]
             display = group.display
@@ -257,7 +283,8 @@ class LickPanel(W.QWidget):
         p = result.reward_params
         masked = sum(row["fp_status"] == "reward_window_overlap" for row in result.groups["voluntary_bout"].events)
         qc_excl = sum(
-            bool(row.get("qc_excluded")) and row.get("auto_fp_status") == "included"
+            bool(row.get("qc_excluded"))
+            and (row.get("auto_z_status") if group.z is not None else row.get("auto_fp_status")) == "included"
             for group in result.groups.values()
             for row in group.events
         )
@@ -289,7 +316,13 @@ class TonePanel(W.QWidget):
         self.color.addItem("Red", "red")
         self.color.addItem("Green", "green")
         self.color.setCurrentIndex(self.color.findData(params.fp_color))
+        self.signal = W.QComboBox()
+        for label, value in (("ΔF/F₀ (%)", "dff"), ("Z-score", "z")):
+            self.signal.addItem(label, value)
+        self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
         self.baseline_mode = W.QComboBox()
+        self.baseline_mode.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.baseline_mode.setMinimumContentsLength(8)
         for key, label, desc in BASELINE_MODES:
             self.baseline_mode.addItem(label, key)
             self.baseline_mode.setItemData(self.baseline_mode.count() - 1, desc, QtCore.Qt.ItemDataRole.ToolTipRole)
@@ -301,12 +334,17 @@ class TonePanel(W.QWidget):
         self.pre.valueChanged.connect(lambda *_: self.changed.emit())
         self.post.valueChanged.connect(lambda *_: self.changed.emit())
         self.color.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        self.signal.currentIndexChanged.connect(lambda *_: self.changed.emit())
         self.baseline_mode.currentIndexChanged.connect(lambda *_: self.changed.emit())
         self.apply_button = W.QPushButton("Update tone analysis")
         self.apply_button.clicked.connect(self.requested.emit)
-        form.addWidget(W.QLabel("Baseline"), 1, 0)
-        form.addWidget(self.baseline_mode, 1, 1, 1, 2)
-        form.addWidget(self.apply_button, 1, 3, 1, 3)
+        form.addWidget(W.QLabel("Display"), 1, 0)
+        form.addWidget(self.signal, 1, 1)
+        form.addWidget(W.QLabel("Baseline"), 1, 2)
+        form.addWidget(self.baseline_mode, 1, 3)
+        form.addWidget(self.apply_button, 1, 4, 1, 2)
+        for col in (1, 3, 5):
+            form.setColumnStretch(col, 1)
         layout.addWidget(self.controls)
         self.summary = W.QLabel()
         self.summary.setWordWrap(True)
@@ -343,7 +381,15 @@ class TonePanel(W.QWidget):
 
     def parameters(self) -> ToneParameters:
         return ToneParameters(self.pre.value(), self.post.value(), self.color.currentData(),
-                              self.baseline_mode.currentData())
+                              self.baseline_mode.currentData(), self.signal.currentData())
+
+    def set_sweep_bleach_active(self, active: bool) -> None:
+        self.baseline_mode.setEnabled(not active)
+        self.baseline_mode.setToolTip(
+            "Whole-sweep exponential bleach detrending is enabled in Processing; events use constant "
+            "pre-event mean baseline (0%). Uncheck 'Exp bleach detrend (events)' to use per-trial baseline fitting."
+            if active else ""
+        )
 
     def clear(self, message="Load a tone recording, then update the tone analysis."):
         self.result = None
@@ -357,10 +403,12 @@ class TonePanel(W.QWidget):
 
     def display(self, result):
         self.result = result
+        use_z = result.z_groups is not None
+        signal_label = "FP z-score" if use_z else "ΔF/F₀ (%)"
         exclusions = []
         limits = [0.]
         for sid, label, _ in TONE_GROUPS:
-            group = result.groups[sid]
+            group = result.display_groups[sid]
             rows = [row for row in result.trials if row["sound_id"] == sid and
                     row["fp_status"] != "outside_selected_sweep"]
             for curve, values in zip(self.curves[sid], (group.mean, group.mean - group.sem, group.mean + group.sem)):
@@ -369,8 +417,9 @@ class TonePanel(W.QWidget):
                 if len(finite):
                     limits.extend((finite.min(), finite.max()))
             plot = self.plots[sid]
+            plot.setLabel("left", signal_label)
             plot.setTitle(f"{label} · Sound ID {sid} · {len(group.numbers)}/{len(rows)} trials included")
-            excluded = exclusion_summary(rows)
+            excluded = exclusion_summary(rows, use_z)
             if excluded:
                 exclusions.append(f"{label} · {excluded}")
         first = next(iter(self.plots.values()))
@@ -378,7 +427,9 @@ class TonePanel(W.QWidget):
         low, high = min(limits), max(limits)
         if low < high:
             first.setYRange(low, high, padding=.06)
-        self.summary.setText(f"{result.params.fp_color.capitalize()} FP mean ± SEM · Shading marks 5 s of tone playback. "
+        else:
+            first.setYRange(-1, 1, padding=0)
+        self.summary.setText(f"{result.params.fp_color.capitalize()} {signal_label} mean ± SEM · Shading marks 5 s of tone playback. "
                              + result.message)
         self.summary.setToolTip("\n".join(exclusions))
 
@@ -615,7 +666,7 @@ class InfusionBleachComparisonPanel(W.QWidget):
             self.edge_regions.append(edge)
 
         self.corrected_plot.setLabel("left", "ΔF/F₀ (%)")
-        self.fit_plot.setLabel("left", "Demodulated FP")
+        self.fit_plot.setLabel("left", "Extracted FP")
         self.fit_plot.setLabel("bottom", "Time from 1st infusion", units="s")
 
         self.drug_raw_curve = self.corrected_plot.plot(pen=pg.mkPen("#ad4057", width=1.4))
@@ -1055,7 +1106,7 @@ class InfusionPanel(W.QWidget):
         self.mean_plot.hideAxis("bottom")
         self.fit_plot.setLabel("bottom", "Time from infusion onset", units="s")
         self.mean_plot.setLabel("left", "ΔF/F₀ (%)")
-        self.fit_plot.setLabel("left", "Demodulated FP")
+        self.fit_plot.setLabel("left", "Extracted FP")
         self.mean_curves = {}
         for key, label, color in CONDITIONS:
             mean = self.mean_plot.plot(name=label, pen=pg.mkPen(color, width=2))
@@ -1251,7 +1302,7 @@ class InfusionBleachPanel(W.QWidget):
             self.cursors.append(cursor)
 
         self.corrected_plot.addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#777777", style=QtCore.Qt.PenStyle.DashLine)))
-        self.fit_plot.setLabel("left", "Demodulated FP")
+        self.fit_plot.setLabel("left", "Extracted FP")
         self.corrected_plot.setLabel("left", "ΔF/F₀ (%)")
         self.corrected_plot.setLabel("bottom", "WaveSurfer time", units="s")
 
@@ -1410,6 +1461,64 @@ class InfusionBleachPanel(W.QWidget):
                 return
 
 
+MAX_VISIBLE_TTL_CYCLES = 80
+
+
+@dataclass(frozen=True)
+class TTLChannelOverlay:
+    color: str
+    on_windows_s: np.ndarray
+    dark_windows_s: np.ndarray
+    raw_on: np.ndarray | None
+    dark_mean: np.ndarray | None
+    period_ms: float
+    skip_ms: float
+    avg_ms: float
+    dark_skip_ms: float
+    dark_avg_ms: float
+    is_fp_channel: bool = True
+
+
+def _ttl_segment_xy(windows: np.ndarray, values: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """Build NaN-separated horizontal line segments [s0, e0, nan, ...] for finite window/value pairs."""
+    if values is None or len(windows) == 0 or len(values) == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    valid = np.all(np.isfinite(windows), axis=1) & np.isfinite(values)
+    if not np.any(valid):
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    w = windows[valid]
+    v = values[valid]
+    k = len(w)
+    xs = np.full((k, 3), np.nan, dtype=np.float64)
+    ys = np.full((k, 3), np.nan, dtype=np.float64)
+    xs[:, 0] = w[:, 0]
+    xs[:, 1] = w[:, 1]
+    ys[:, 0] = v
+    ys[:, 1] = v
+    return xs.ravel(), ys.ravel()
+
+
+def _sync_region_pool(
+    plot: pg.PlotItem,
+    pool: list[pg.LinearRegionItem],
+    intervals: Sequence[tuple[float, float]] | np.ndarray,
+    brush,
+    pen,
+) -> None:
+    count = len(intervals)
+    while len(pool) < count:
+        region = pg.LinearRegionItem(movable=False, brush=brush, pen=pen)
+        region.setZValue(-10)
+        plot.addItem(region, ignoreBounds=True)
+        pool.append(region)
+    for idx, region in enumerate(pool):
+        if idx < count:
+            region.setRegion((float(intervals[idx][0]), float(intervals[idx][1])))
+            region.setVisible(True)
+        else:
+            region.setVisible(False)
+
+
 class ChannelJob(QtCore.QThread):
     result = QtCore.Signal(int, object)
     failed = QtCore.Signal(int, str)
@@ -1450,32 +1559,86 @@ class ChannelPanel(W.QWidget):
         self.region = (0., 1.)
         self.checks, self.plots, self.curves, self.cursors = {}, {}, {}, {}
         self.traces = {}
+        self.ttl_overlays: dict[int, TTLChannelOverlay] = {}
+        self._ttl_on_regions: dict[int, list[pg.LinearRegionItem]] = {}
+        self._ttl_dark_regions: dict[int, list[pg.LinearRegionItem]] = {}
+        self._ttl_on_means: dict[int, pg.PlotDataItem] = {}
+        self._ttl_dark_means: dict[int, pg.PlotDataItem] = {}
         self._rebuilding = False
         layout = W.QVBoxLayout(self)
         self.selector = W.QWidget()
         self.selector_layout = W.QGridLayout(self.selector)
         self.selector_layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.selector)
+        if not self.external_graphics:
+            self.ttl_bar = W.QWidget()
+            ttl_layout = W.QVBoxLayout(self.ttl_bar)
+            ttl_layout.setContentsMargins(0, 0, 0, 0)
+            ttl_layout.setSpacing(2)
+            ttl_top = W.QHBoxLayout()
+            ttl_top.setContentsMargins(0, 0, 0, 0)
+            ttl_top.setSpacing(8)
+            self.ttl_overlay_check = W.QCheckBox("Show TTL avg / dark windows")
+            self.ttl_overlay_check.setChecked(True)
+            self.ttl_overlay_check.setToolTip(
+                "Overlay shaded ON-average and Dark-average intervals plus calculated cycle mean levels on native FP traces."
+            )
+            self.ttl_overlay_check.toggled.connect(lambda *_: self._update_ttl_overlays())
+            self.ttl_zoom_button = W.QPushButton("Zoom to TTL cycles")
+            self.ttl_zoom_button.setToolTip(
+                "Zoom to ~5 TTL cycles around the current cursor position and show active FP channels."
+            )
+            self.ttl_zoom_button.clicked.connect(self.zoom_to_ttl_cycles)
+            self.ttl_key = W.QLabel()
+            self.ttl_key.setTextFormat(QtCore.Qt.TextFormat.RichText)
+            self.ttl_key.setWordWrap(True)
+            ttl_top.addWidget(self.ttl_overlay_check)
+            ttl_top.addWidget(self.ttl_zoom_button)
+            ttl_top.addWidget(self.ttl_key, 1)
+            self.ttl_hint = W.QLabel()
+            self.ttl_hint.setWordWrap(True)
+            self.ttl_hint.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            self.ttl_hint.setStyleSheet("color:#3c5568;")
+            ttl_layout.addLayout(ttl_top)
+            ttl_layout.addWidget(self.ttl_hint)
+            self.ttl_bar.hide()
+            layout.addWidget(self.ttl_bar)
         self.status = W.QLabel("Load a recording to select WaveSurfer channels.")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.graphics = graphics if graphics is not None else pg.GraphicsLayoutWidget()
+        self.scroll: W.QScrollArea | None = None
         if not self.external_graphics:
             scroll = W.QScrollArea()
             scroll.setWidgetResizable(True)
             self.graphics.setBackground("w")
             scroll.setWidget(self.graphics)
             layout.addWidget(scroll, 1)
+            self.scroll = scroll
         self.timer = QtCore.QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.setInterval(120)
         self.timer.timeout.connect(self._start)
         self.graphics.scene().sigMouseClicked.connect(self._clicked)
 
-    def set_recording(self, recording=None, sweep=None, roles=None):
+    def set_recording(self, recording=None, sweep=None, roles=None, ttl_overlays=None):
         self.invalidate()
         self.recording, self.sweep = recording, sweep
         self.roles = roles
+        self.ttl_overlays = dict(ttl_overlays or {}) if (not self.external_graphics and recording is not None) else {}
+        if not self.external_graphics:
+            if self.ttl_overlays:
+                colors = {ov.color for ov in self.ttl_overlays.values()}
+                parts = []
+                if "green" in colors:
+                    parts.append('<span style="color:#0b7a3e;font-weight:700;">&#9632;</span> Green ON')
+                if "red" in colors:
+                    parts.append('<span style="color:#b81d38;font-weight:700;">&#9632;</span> Red ON')
+                parts.append('<span style="color:#2c4c8a;font-weight:700;">&#9632;</span> Dark avg')
+                self.ttl_key.setText(" &nbsp; ".join(parts) + " &nbsp; (solid bars = computed mean)")
+                self.ttl_bar.show()
+            else:
+                self.ttl_bar.hide()
         while self.selector_layout.count():
             item = self.selector_layout.takeAt(0)
             if item.widget():
@@ -1515,6 +1678,8 @@ class ChannelPanel(W.QWidget):
         else:
             self.graphics.clear()
         self.plots, self.curves, self.cursors = {}, {}, {}
+        self._ttl_on_regions, self._ttl_dark_regions = {}, {}
+        self._ttl_on_means, self._ttl_dark_means = {}, {}
         active = [p for p, box in self.checks.items() if box.isChecked()]
         for row, pos in enumerate(active):
             plot = self.graphics.addPlot(row=row + self.row_offset, col=0)
@@ -1526,24 +1691,236 @@ class ChannelPanel(W.QWidget):
                 plot.setXLink(self.primary)
             elif row:
                 plot.setXLink(self.plots[active[0]])
-            curve = plot.plot(pen=pg.mkPen(pg.intColor(pos, hues=8, values=1, maxValue=165), width=1))
+            ov = self.ttl_overlays.get(pos)
+            trace_pen = pg.mkPen("#2b3642", width=1.1) if (ov is not None and ov.is_fp_channel) else pg.mkPen(pg.intColor(pos, hues=8, values=1, maxValue=165), width=1)
+            if ov is not None and ov.is_fp_channel:
+                plot.addLegend(
+                    offset=(-8, 3),
+                    colCount=3,
+                    brush=pg.mkBrush(255, 255, 255, 220),
+                    pen=pg.mkPen("#d5dfe6"),
+                )
+            curve = plot.plot(pen=trace_pen, name="Native trace" if (ov is not None and ov.is_fp_channel) else None)
             cursor = pg.InfiniteLine(self.current_time, angle=90, pen="#cc5050")
             plot.addItem(cursor, ignoreBounds=True)
             self.plots[pos], self.curves[pos], self.cursors[pos] = plot, curve, cursor
+            if ov is not None:
+                self._ttl_on_regions[pos] = []
+                self._ttl_dark_regions[pos] = []
+                if ov.is_fp_channel:
+                    on_color = "#0b7a3e" if ov.color == "green" else "#b81d38"
+                    on_mean_curve = plot.plot([], [], pen=pg.mkPen(on_color, width=2.4), name="ON avg")
+                    dark_mean_curve = plot.plot([], [], pen=pg.mkPen("#2c4c8a", width=2.4), name="Dark avg")
+                    on_mean_curve.setZValue(5)
+                    dark_mean_curve.setZValue(5)
+                    self._ttl_on_means[pos] = on_mean_curve
+                    self._ttl_dark_means[pos] = dark_mean_curve
         if not self.external_graphics:
             self.graphics.setMinimumHeight(max(250, len(active) * 145))
+        self.graphics.ci.layout.invalidate()
+        size = self.graphics.size()
+        if size.width() > 0 and size.height() > 0:
+            self.graphics.setRange(QtCore.QRectF(0, 0, size.width(), size.height()), padding=0, disableAutoPixel=False)
+        self.graphics.ci.layout.activate()
         if active:
             if self.primary is not None:
                 self.region = tuple(self.primary.viewRange()[0])
             self.plots[active[0]].setXRange(*self.region, padding=0)
             self.plots[active[0]].sigXRangeChanged.connect(self._range_changed)
         self._rebuilding = False
+        self._update_ttl_overlays()
         self.refresh()
 
     def _range_changed(self, plot, region):
         if not self._rebuilding:
             self.region = tuple(region)
+            self._update_ttl_overlays()
             self.refresh()
+
+    def _clear_plot_ttl_overlay(self, pos: int) -> None:
+        for region in self._ttl_on_regions.get(pos, ()):
+            region.setVisible(False)
+        for region in self._ttl_dark_regions.get(pos, ()):
+            region.setVisible(False)
+        if pos in self._ttl_on_means:
+            self._ttl_on_means[pos].setData([], [])
+        if pos in self._ttl_dark_means:
+            self._ttl_dark_means[pos].setData([], [])
+
+    def _update_ttl_overlays(self) -> None:
+        if self.external_graphics or not hasattr(self, "ttl_bar"):
+            return
+        if not self.ttl_overlays:
+            return
+        if not self.ttl_overlay_check.isChecked():
+            for pos in list(self._ttl_on_regions):
+                self._clear_plot_ttl_overlay(pos)
+            self.ttl_hint.setText("TTL avg / dark window overlay hidden.")
+            return
+
+        plotted = [pos for pos in self.plots if pos in self.ttl_overlays]
+        if not plotted:
+            for pos in list(self._ttl_on_regions):
+                self._clear_plot_ttl_overlay(pos)
+            targets = [pos for pos, ov in self.ttl_overlays.items() if ov.is_fp_channel] or list(self.ttl_overlays)
+            labels = ", ".join(channel_label(self.recording, pos, self.roles) for pos in targets)
+            self.ttl_hint.setText(
+                f"Check {labels} above (or click 'Zoom to TTL cycles') to inspect ON / dark windows."
+            )
+            return
+
+        x_lo, x_hi = self.region
+        shown_counts: list[int] = []
+        first_visible_ov: TTLChannelOverlay | None = None
+        too_many = 0
+
+        for pos in plotted:
+            ov = self.ttl_overlays[pos]
+            plot = self.plots[pos]
+            on_wins = ov.on_windows_s
+            if len(on_wins) == 0:
+                self._clear_plot_ttl_overlay(pos)
+                continue
+            lo = int(np.searchsorted(on_wins[:, 1], x_lo, side="right"))
+            hi = int(np.searchsorted(on_wins[:, 0], x_hi, side="left"))
+            visible_cycles = max(0, hi - lo)
+            if visible_cycles == 0:
+                self._clear_plot_ttl_overlay(pos)
+                continue
+            if visible_cycles > MAX_VISIBLE_TTL_CYCLES:
+                self._clear_plot_ttl_overlay(pos)
+                too_many = max(too_many, visible_cycles)
+                continue
+
+            vis_on = on_wins[lo:hi]
+            on_brush = pg.mkBrush(34, 158, 92, 55) if ov.color == "green" else pg.mkBrush(208, 60, 88, 55)
+            on_pen = pg.mkPen(34, 158, 92, 130) if ov.color == "green" else pg.mkPen(208, 60, 88, 130)
+            _sync_region_pool(plot, self._ttl_on_regions[pos], vis_on, on_brush, on_pen)
+
+            lo_dk = max(0, lo - 1)
+            hi_dk = min(len(ov.dark_windows_s), hi + 1)
+            dk_slice = ov.dark_windows_s[lo_dk:hi_dk]
+            keep_dk = (
+                np.all(np.isfinite(dk_slice), axis=1)
+                & (dk_slice[:, 1] >= x_lo)
+                & (dk_slice[:, 0] <= x_hi)
+            )
+            vis_dk_all = dk_slice[keep_dk]
+            unique_dk: list[tuple[float, float]] = []
+            seen_dk: set[tuple[float, float]] = set()
+            for row in vis_dk_all:
+                pair = (float(row[0]), float(row[1]))
+                if pair not in seen_dk:
+                    seen_dk.add(pair)
+                    unique_dk.append(pair)
+            _sync_region_pool(
+                plot,
+                self._ttl_dark_regions[pos],
+                unique_dk,
+                pg.mkBrush(70, 102, 165, 50),
+                pg.mkPen(70, 102, 165, 130),
+            )
+
+            if pos in self._ttl_on_means and ov.raw_on is not None:
+                xs_on, ys_on = _ttl_segment_xy(vis_on, ov.raw_on[lo:hi])
+                self._ttl_on_means[pos].setData(xs_on, ys_on, connect="finite")
+            if pos in self._ttl_dark_means:
+                if ov.dark_mean is not None:
+                    dk_vals = ov.dark_mean[lo_dk:hi_dk][keep_dk]
+                    xs_dk, ys_dk = _ttl_segment_xy(vis_dk_all, dk_vals)
+                    self._ttl_dark_means[pos].setData(xs_dk, ys_dk, connect="finite")
+                else:
+                    self._ttl_dark_means[pos].setData([], [])
+
+            shown_counts.append(visible_cycles)
+            if first_visible_ov is None:
+                first_visible_ov = ov
+
+        if first_visible_ov is not None:
+            n_cycles = max(shown_counts)
+            on_end = first_visible_ov.skip_ms + first_visible_ov.avg_ms
+            dark_desc = (
+                f"skip {first_visible_ov.dark_skip_ms:g} ms, {first_visible_ov.dark_avg_ms:g} ms"
+                if first_visible_ov.dark_avg_ms > 0
+                else f"skip {first_visible_ov.dark_skip_ms:g} ms, full dark"
+            )
+            self.ttl_hint.setText(
+                f"Showing {n_cycles} cycle(s) · ON avg [{first_visible_ov.skip_ms:g}–{on_end:g} ms] · "
+                f"Dark avg [{dark_desc}] · solid bars show calculated means."
+            )
+        elif too_many > MAX_VISIBLE_TTL_CYCLES:
+            self.ttl_hint.setText(
+                f"Zoom in to ≤{MAX_VISIBLE_TTL_CYCLES} cycles (currently {too_many:,} in view) "
+                "or click 'Zoom to TTL cycles' to inspect ON / dark windows."
+            )
+        else:
+            self.ttl_hint.setText("No TTL cycles in the current time range.")
+
+    def zoom_to_ttl_cycles(self) -> None:
+        if self.recording is None or self.sweep is None or not self.ttl_overlays:
+            return
+        if not self.external_graphics and hasattr(self, "ttl_overlay_check") and not self.ttl_overlay_check.isChecked():
+            with QtCore.QSignalBlocker(self.ttl_overlay_check):
+                self.ttl_overlay_check.setChecked(True)
+        fp_positions = [
+            pos for pos, ov in self.ttl_overlays.items()
+            if ov.is_fp_channel and pos in self.checks and self.checks[pos].isEnabled()
+        ]
+        target_positions = fp_positions or [
+            pos for pos in self.ttl_overlays if pos in self.checks and self.checks[pos].isEnabled()
+        ]
+        if target_positions and not any(self.checks[pos].isChecked() for pos in target_positions):
+            for pos in target_positions:
+                with QtCore.QSignalBlocker(self.checks[pos]):
+                    self.checks[pos].setChecked(True)
+            self._selection_changed()
+
+        chosen: TTLChannelOverlay | None = None
+        for pos in self.plots:
+            ov = self.ttl_overlays.get(pos)
+            if ov is not None and ov.is_fp_channel and len(ov.on_windows_s) > 0:
+                chosen = ov
+                break
+        if chosen is None:
+            for ov in self.ttl_overlays.values():
+                if len(ov.on_windows_s) > 0:
+                    chosen = ov
+                    break
+        if chosen is None:
+            return
+
+        period_s = max(chosen.period_ms * 1e-3, 1e-3)
+        span_s = max(5.0 * period_s, 0.05)
+        dur = self.sweep.samples / self.recording.fs
+        if chosen.on_windows_s[0, 0] <= self.current_time <= chosen.on_windows_s[-1, 1]:
+            x0 = max(0.0, self.current_time - 0.2 * span_s)
+        else:
+            x0 = max(0.0, float(chosen.on_windows_s[0, 0]) - 0.5 * period_s)
+        x1 = min(dur, x0 + span_s)
+        if (x1 - x0) < span_s:
+            x0 = max(0.0, x1 - span_s)
+        if self.plots:
+            next(iter(self.plots.values())).setXRange(x0, x1, padding=0)
+            for plot in self.plots.values():
+                plot.enableAutoRange(axis="y", enable=True)
+        if not self.external_graphics and self.scroll is not None:
+            QtCore.QTimer.singleShot(0, self, self._scroll_to_fp_plots)
+
+    def _scroll_to_fp_plots(self) -> None:
+        if self.scroll is None:
+            return
+        fp_plots = [
+            self.plots[pos] for pos in self.plots
+            if pos in self.ttl_overlays and self.ttl_overlays[pos].is_fp_channel
+        ] or [self.plots[pos] for pos in self.plots if pos in self.ttl_overlays]
+        if not fp_plots:
+            return
+        self.graphics.ci.layout.activate()
+        rects = [plot.sceneBoundingRect() for plot in fp_plots if plot.sceneBoundingRect().height() > 0]
+        if not rects:
+            return
+        self.scroll.ensureVisible(0, int(rects[-1].bottom()) + 4, 0, 8)
+        self.scroll.ensureVisible(0, int(rects[0].top()) - 4, 0, 8)
 
     def refresh(self):
         self.token += 1
@@ -1608,3 +1985,298 @@ class ChannelPanel(W.QWidget):
         self.stopping = True
         self.invalidate()
         return self.worker
+
+
+class GoNoGoPanel(W.QWidget):
+    """Single-recording Go/NoGo behavioral FP panel (Hit, Miss, FA, CR, Reward Delivery, Voluntary Licking)."""
+
+    requested = QtCore.Signal()
+    changed = QtCore.Signal()
+
+    def __init__(self, params: GoNoGoParameters, parent=None):
+        super().__init__(parent)
+        self.result: GoNoGoAnalysis | None = None
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
+
+        self.controls = W.QWidget()
+        form = W.QGridLayout(self.controls)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(6)
+        form.setVerticalSpacing(3)
+
+        self.pre = number(params.pre_s, 0.01, 3600.0, " s")
+        self.post = number(params.post_s, 0.01, 3600.0, " s")
+        self.color = W.QComboBox()
+        self.color.addItem("Red", "red")
+        self.color.addItem("Green", "green")
+        self.color.setCurrentIndex(max(0, self.color.findData(params.fp_color)))
+
+        self.signal = W.QComboBox()
+        for label, value in (("ΔF/F₀ (%)", "dff"), ("Z-score", "z")):
+            self.signal.addItem(label, value)
+        self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
+        self.baseline_mode = W.QComboBox()
+        self.baseline_mode.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.baseline_mode.setMinimumContentsLength(8)
+        for key, label, desc in BASELINE_MODES:
+            self.baseline_mode.addItem(label, key)
+            self.baseline_mode.setItemData(self.baseline_mode.count() - 1, desc, QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.baseline_mode.setCurrentIndex(max(0, self.baseline_mode.findData(params.baseline_mode)))
+        self.lick_threshold = number(params.lick_threshold_v, -100.0, 100.0, " V", 3)
+        self.quiet_s = number(params.quiet_s, 0.01, 3600.0, " s")
+        self.layout_mode = W.QComboBox()
+        for key, label in GONOGO_LAYOUT_MODES:
+            self.layout_mode.addItem(label, key)
+        self.layout_mode.currentIndexChanged.connect(self._render_current)
+
+        for col, (lbl, ctrl) in enumerate((
+            ("Before", self.pre),
+            ("After", self.post),
+            ("FP", self.color),
+            ("Display", self.signal),
+        )):
+            form.addWidget(W.QLabel(lbl), 0, col * 2)
+            form.addWidget(ctrl, 0, col * 2 + 1)
+
+        for col, (lbl, ctrl) in enumerate((
+            ("Baseline", self.baseline_mode),
+            ("Piezo ≥", self.lick_threshold),
+            ("Quiet", self.quiet_s),
+        )):
+            form.addWidget(W.QLabel(lbl), 1, col * 2)
+            form.addWidget(ctrl, 1, col * 2 + 1)
+        form.addWidget(W.QLabel("Layout"), 1, 6)
+        form.addWidget(self.layout_mode, 1, 7)
+
+        for ctrl in (self.pre, self.post, self.lick_threshold, self.quiet_s):
+            ctrl.valueChanged.connect(lambda *_: self.changed.emit())
+        for combo in (self.color, self.signal, self.baseline_mode):
+            combo.currentIndexChanged.connect(lambda *_: self.changed.emit())
+
+        cats_box = W.QVBoxLayout()
+        cats_box.setContentsMargins(0, 0, 0, 0)
+        cats_box.setSpacing(2)
+        self.category_checks: dict[str, W.QCheckBox] = {}
+        for slice_cats in (GONOGO_CATEGORIES[:4], GONOGO_CATEGORIES[4:]):
+            row_layout = W.QHBoxLayout()
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(8)
+            for key, label, color in slice_cats:
+                chk = W.QCheckBox(label)
+                chk.setChecked(True)
+                chk.setStyleSheet(f"color:{color}; font-weight:600;")
+                chk.toggled.connect(self._render_current)
+                row_layout.addWidget(chk)
+                self.category_checks[key] = chk
+            row_layout.addStretch(1)
+            cats_box.addLayout(row_layout)
+        cats_widget = W.QWidget()
+        cats_widget.setLayout(cats_box)
+        form.addWidget(cats_widget, 2, 0, 1, 6)
+        self.apply_button = W.QPushButton("Update Go/NoGo")
+        self.apply_button.clicked.connect(self.requested.emit)
+        form.addWidget(self.apply_button, 2, 6, 1, 2)
+        for col in (1, 3, 5, 7):
+            form.setColumnStretch(col, 1)
+        layout.addWidget(self.controls)
+
+        self.summary = W.QLabel("Load a Go/NoGo recording to inspect behavioral responses.")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+
+        self.graphics = pg.GraphicsLayoutWidget()
+        self.graphics.setBackground("w")
+        self.graphics.setMinimumHeight(200)
+        self.scroll = W.QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(W.QFrame.Shape.NoFrame)
+        self.scroll.setWidget(self.graphics)
+        layout.addWidget(self.scroll, 1)
+
+        self.plots: dict[str, pg.PlotItem] = {}
+        self.clear()
+
+    def parameters(self) -> GoNoGoParameters:
+        return GoNoGoParameters(
+            pre_s=self.pre.value(),
+            post_s=self.post.value(),
+            fp_color=self.color.currentData(),
+            baseline_mode=self.baseline_mode.currentData(),
+            signal=self.signal.currentData(),
+            lick_threshold_v=self.lick_threshold.value(),
+            quiet_s=self.quiet_s.value(),
+        )
+
+    def set_sweep_bleach_active(self, active: bool) -> None:
+        self.baseline_mode.setEnabled(not active)
+        self.baseline_mode.setToolTip(
+            "Whole-sweep exponential bleach detrending is enabled in Processing; events use constant "
+            "pre-event mean baseline (0%). Uncheck 'Exp bleach detrend (events)' to use per-trial baseline fitting."
+            if active else ""
+        )
+
+    def _sync_graphics_geometry(self) -> None:
+        self.graphics.ci.layout.invalidate()
+        size = self.graphics.size()
+        if size.width() > 0 and size.height() > 0:
+            self.graphics.setRange(QtCore.QRectF(0, 0, size.width(), size.height()), padding=0, disableAutoPixel=False)
+        self.graphics.ci.layout.activate()
+
+    def clear(self, message="Load a Go/NoGo recording to inspect behavioral responses."):
+        self.result = None
+        self.summary.setText(message)
+        self.summary.setToolTip("")
+        self.graphics.clear()
+        self.plots = {}
+        plot = self.graphics.addPlot(row=0, col=0)
+        plot.showGrid(x=True, y=True, alpha=0.18)
+        plot.setLabel("left", "ΔF/F₀ (%)")
+        plot.setLabel("bottom", "Time from event onset", units="s")
+        plot.setYRange(-1, 1, padding=0)
+        self.plots["overlay"] = plot
+        self.graphics.setMinimumHeight(200)
+        self._sync_graphics_geometry()
+
+    def display(self, result: GoNoGoAnalysis) -> None:
+        self.result = result
+        self._render_current()
+
+    def _render_current(self, *_) -> None:
+        result = self.result
+        if result is None:
+            return
+        use_z = result.params.signal == "z"
+        metric = "FP z-score" if use_z else "ΔF/F₀ (%)"
+        bsum = result.behavior_summary
+        stat_parts = [
+            f"{result.params.fp_color.capitalize()} {metric} ± SEM",
+            f"Trials: tone · Reward: Harp TTL + piezo ≥ {result.params.lick_threshold_v:g} V · Random: 1st lick post-manual",
+        ]
+        if bsum["n_total"] > 0:
+            hr = f"{bsum['hit_rate_pct']:.1f}%" if bsum["hit_rate_pct"] is not None else "n/a"
+            far = f"{bsum['false_alarm_rate_pct']:.1f}%" if bsum["false_alarm_rate_pct"] is not None else "n/a"
+            dp = f"{bsum['d_prime']:.2f}" if bsum["d_prime"] is not None else "n/a"
+            stat_parts.append(
+                f"Trials: {bsum['n_total']} (Hit {bsum['hits']}, Miss {bsum['misses']}, "
+                f"FA {bsum['false_alarms']}, CR {bsum['correct_rejections']}, Catch {bsum['n_catch']})"
+            )
+            stat_parts.append(f"Hit% {hr} · FA% {far} · d' {dp}")
+        else:
+            stat_parts.append(result.message)
+
+        count_parts = []
+        exclusions = []
+        for key, label, _ in GONOGO_CATEGORIES:
+            group = result.groups[key]
+            disp = group.display
+            count_parts.append(f"{label}: {len(disp.numbers)}/{group.detected}")
+            rows = group.events
+            if rows:
+                excl = exclusion_summary(rows, use_z)
+                if excl:
+                    exclusions.append(f"{label}: {excl}")
+        self.summary.setText(" · ".join(stat_parts) + "\nIncluded: " + " | ".join(count_parts))
+        self.summary.setToolTip("\n".join(exclusions) if exclusions else result.message)
+
+        self.graphics.clear()
+        self.plots = {}
+        active_cats = [
+            (key, label, color)
+            for key, label, color in GONOGO_CATEGORIES
+            if self.category_checks[key].isChecked()
+        ]
+        if not active_cats:
+            active_cats = list(GONOGO_CATEGORIES[:1])
+
+        layout_mode = self.layout_mode.currentData() or "overlay"
+        x_label = "Time from tone / reward / bout onset"
+
+        if layout_mode == "overlay":
+            plot = self.graphics.addPlot(row=0, col=0)
+            plot.showGrid(x=True, y=True, alpha=0.18)
+            plot.getAxis("left").setWidth(62)
+            plot.getAxis("left").enableAutoSIPrefix(False)
+            plot.getAxis("bottom").enableAutoSIPrefix(False)
+            plot.setLabel("left", metric)
+            plot.setLabel("bottom", x_label, units="s")
+            plot.addLegend(offset=(8, 4), colCount=4)
+            plot.addItem(pg.InfiniteLine(pos=0.0, angle=90, pen=pg.mkPen("#526778", width=1, style=QtCore.Qt.PenStyle.DashLine)),
+                         ignoreBounds=True)
+            limits = [0.0]
+            for key, label, color in active_cats:
+                group = result.groups[key]
+                disp = group.display
+                if not disp.numbers:
+                    continue
+                mean_curve = plot.plot(result.time_s, disp.mean, pen=pg.mkPen(color, width=2),
+                                       name=f"{label} (n={len(disp.numbers)})", connect="finite")
+                mean_curve.setZValue(2)
+                if len(disp.numbers) > 1:
+                    lo_vals = disp.mean - disp.sem
+                    hi_vals = disp.mean + disp.sem
+                    lower = plot.plot(result.time_s, lo_vals, pen=pg.mkPen((0, 0, 0, 0)), connect="finite")
+                    upper = plot.plot(result.time_s, hi_vals, pen=pg.mkPen((0, 0, 0, 0)), connect="finite")
+                    brush = pg.mkColor(color)
+                    brush.setAlpha(40)
+                    plot.addItem(pg.FillBetweenItem(lower, upper, brush=brush))
+                    for arr in (lo_vals, hi_vals):
+                        fin = arr[np.isfinite(arr)]
+                        if len(fin):
+                            limits.extend((float(fin.min()), float(fin.max())))
+                fin_m = disp.mean[np.isfinite(disp.mean)]
+                if len(fin_m):
+                    limits.extend((float(fin_m.min()), float(fin_m.max())))
+            plot.setXRange(-result.params.pre_s, result.params.post_s, padding=0)
+            lo, hi = min(limits), max(limits)
+            pad = max((hi - lo) * 0.15, abs(hi) * 0.01, 0.25)
+            plot.setYRange(lo - pad, hi + pad, padding=0)
+            self.plots["overlay"] = plot
+            self.graphics.setMinimumHeight(240)
+        else:
+            first_plot = None
+            limits = [0.0]
+            for idx, (key, label, color) in enumerate(active_cats):
+                plot = self.graphics.addPlot(row=idx, col=0)
+                plot.showGrid(x=True, y=True, alpha=0.18)
+                plot.getAxis("left").setWidth(62)
+                plot.getAxis("left").enableAutoSIPrefix(False)
+                plot.getAxis("bottom").enableAutoSIPrefix(False)
+                plot.setLabel("left", metric)
+                plot.addItem(pg.InfiniteLine(pos=0.0, angle=90, pen=pg.mkPen("#526778", width=1, style=QtCore.Qt.PenStyle.DashLine)),
+                             ignoreBounds=True)
+                group = result.groups[key]
+                disp = group.display
+                plot.setTitle(f"{label} · {len(disp.numbers)}/{group.detected} included")
+                if disp.numbers:
+                    plot.plot(result.time_s, disp.mean, pen=pg.mkPen(color, width=2), connect="finite")
+                    lo_vals = disp.mean - disp.sem
+                    hi_vals = disp.mean + disp.sem
+                    lower = plot.plot(result.time_s, lo_vals, pen=pg.mkPen((0, 0, 0, 0)), connect="finite")
+                    upper = plot.plot(result.time_s, hi_vals, pen=pg.mkPen((0, 0, 0, 0)), connect="finite")
+                    brush = pg.mkColor(color)
+                    brush.setAlpha(45)
+                    plot.addItem(pg.FillBetweenItem(lower, upper, brush=brush))
+                    for arr in (disp.mean, lo_vals, hi_vals):
+                        fin = arr[np.isfinite(arr)]
+                        if len(fin):
+                            limits.extend((float(fin.min()), float(fin.max())))
+                if first_plot is None:
+                    first_plot = plot
+                else:
+                    plot.setXLink(first_plot)
+                    plot.setYLink(first_plot)
+                if idx < len(active_cats) - 1:
+                    plot.hideAxis("bottom")
+                else:
+                    plot.setLabel("bottom", x_label, units="s")
+                self.plots[key] = plot
+            if first_plot is not None:
+                first_plot.setXRange(-result.params.pre_s, result.params.post_s, padding=0)
+                lo, hi = min(limits), max(limits)
+                pad = max((hi - lo) * 0.15, abs(hi) * 0.01, 0.25)
+                first_plot.setYRange(lo - pad, hi + pad, padding=0)
+            self.graphics.setMinimumHeight(max(240, 155 * len(active_cats) + 24))
+        self._sync_graphics_geometry()
+        QtCore.QTimer.singleShot(0, self, self._sync_graphics_geometry)

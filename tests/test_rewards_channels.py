@@ -251,10 +251,43 @@ def test_lick_trial_budget_validation_cancellation_and_legacy_settings(reward_da
     path = tmp_path / "preferences.json"
     save_settings(Parameters(), tmp_path, path, reward=params)
     assert load_lick_settings(path) == LickParameters()
-    edited = LickParameters(.5, 2, 1.25)
+    edited = LickParameters(.5, 2, 1.25, "z")
     save_settings(Parameters(), tmp_path, path, reward=replace(params, source="none"), lick=edited)
     assert load_lick_settings(path) == edited
     assert load_view_settings(path)[0] == params
+    path.write_text('{"lick_analysis":{"pre_s":0.5,"post_s":2.0,"quiet_s":1.25}}')
+    assert load_lick_settings(path) == LickParameters(.5, 2., 1.25, "dff")
+
+
+def test_lick_signal_independent_of_reward_signal_and_exports_zscore(reward_data, tmp_path):
+    raw, session, processed, alignment, params = reward_data
+    reward_z = analyze_rewards(raw, session, processed, alignment, replace(params, signal="z"))
+    lick_dff = analyze_licks(raw, session, processed, alignment, reward_z, LickParameters(pre_s=1., post_s=2., signal="dff"))
+    assert reward_z.z is not None
+    assert lick_dff.groups["reward_first_lick"].z is None
+    assert lick_dff.metadata()["fp_signal"] == "dff"
+
+    reward_dff = analyze_rewards(raw, session, processed, alignment, replace(params, signal="dff"))
+    lick_z = analyze_licks(raw, session, processed, alignment, reward_dff, LickParameters(pre_s=1., post_s=2., signal="z"))
+    assert reward_dff.z is None
+    first = lick_z.groups["reward_first_lick"]
+    assert first.z is not None and first.z.numbers == [1, 3]
+    assert lick_z.metadata()["fp_signal"] == "z"
+    baseline = first.z.trials[:, lick_z.time_s < 0]
+    assert np.allclose(baseline.mean(axis=1), 0, atol=1e-12)
+    assert np.allclose(baseline.std(axis=1, ddof=1), 1)
+    assert np.allclose(first.display.mean, first.z.mean)
+
+    export_licks(tmp_path, lick_z)
+    z_avg = np.genfromtxt(tmp_path / "reward_first_lick_average_z.csv", delimiter=",", names=True)
+    assert np.allclose(z_avg["mean_z"], first.z.mean)
+    assert (tmp_path / "reward_first_lick_fp_trials_z.csv").read_text().splitlines()[0] == (
+        "relative_time_s,event_1_z,event_3_z"
+    )
+    assert (tmp_path / "lick_summary.png").stat().st_size > 1000
+
+    with pytest.raises(ValueError, match="FP signal"):
+        LickParameters(signal="bad").validate()
 
 
 def test_channel_display_preserves_native_spikes_scaling_and_zoom(example):
