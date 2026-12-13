@@ -26,6 +26,9 @@ from .infusion_bleach import (
     BLEACH_MODELS,
     BLEACH_SIGNALS,
     BASELINE_WINDOW_MODES,
+    CONTROL_ALIGN_DESCRIPTIONS,
+    CONTROL_ALIGN_LABELS,
+    CONTROL_ALIGN_MODES,
     CONTROL_SCALING_DESCRIPTIONS,
     CONTROL_SCALING_LABELS,
     CONTROL_SCALING_MODES,
@@ -46,7 +49,8 @@ from .infusions import (
     analyze_infusions,
     load_infusion_sweep,
 )
-from .processing import Cancelled, Parameters, TTLDiagnostics, checkpoint
+from .pipeline import dark_baseline_cache_key, resolve_dark_baseline
+from .processing import Cancelled, DarkBaselineInfo, Parameters, TTLDiagnostics, checkpoint
 
 DRUG_PALETTE = (
     "#1c7585",  # teal (reserved for reference / vehicle when available)
@@ -198,6 +202,9 @@ class MultiInfusionParameters:
     show_subtracted: bool = False
     show_individual_mice: bool = True
     trace_display: str = "smoothed"
+    baseline_rel_start_s: float = -600.0
+    baseline_rel_end_s: float = 0.0
+    control_align: str = "sweep"
 
     def validate(self) -> None:
         if self.analysis_mode not in {k for k, _ in ANALYSIS_MODES}:
@@ -212,12 +219,21 @@ class MultiInfusionParameters:
             raise ValueError("Smoothing window must be between 0 and 600 seconds.")
         if self.baseline_window not in {k for k, _ in BASELINE_WINDOW_MODES}:
             raise ValueError(f"Unknown baseline window mode: {self.baseline_window}")
-        if not np.all(np.isfinite([self.baseline_start_s, self.baseline_end_s])):
+        if not np.all(np.isfinite([
+            self.baseline_start_s, self.baseline_end_s,
+            self.baseline_rel_start_s, self.baseline_rel_end_s,
+        ])):
             raise ValueError("Baseline start/end must be finite.")
         if not (0.0 <= self.baseline_start_s <= 86400.0) or not (0.0 < self.baseline_end_s <= 86400.0):
             raise ValueError("Baseline window bounds must be within 0 to 86400 seconds.")
         if self.baseline_window == "manual" and self.baseline_start_s >= self.baseline_end_s:
             raise ValueError("Manual baseline end must exceed baseline start.")
+        if not (-86400.0 <= self.baseline_rel_start_s < 0.0):
+            raise ValueError("Pre-infusion baseline start must be negative (between -86400 and 0 seconds before 1st infusion).")
+        if not (-86400.0 < self.baseline_rel_end_s <= 0.0):
+            raise ValueError("Pre-infusion baseline end must be between -86400 and 0 seconds relative to 1st infusion.")
+        if self.baseline_window == "before_infusion" and self.baseline_rel_start_s >= self.baseline_rel_end_s:
+            raise ValueError("Pre-infusion baseline end must be greater than baseline start (e.g., -600 s to 0 s).")
         if self.grid_mode not in {k for k, _ in GRID_MODES}:
             raise ValueError(f"Unknown time range mode: {self.grid_mode}")
         if not np.all(np.isfinite([self.window_pre_s, self.window_post_s])):
@@ -234,6 +250,8 @@ class MultiInfusionParameters:
             raise ValueError("Display flags must be boolean.")
         if self.control_scaling not in CONTROL_SCALING_LABELS:
             raise ValueError(f"Unknown control scaling mode: {self.control_scaling}")
+        if self.control_align not in CONTROL_ALIGN_LABELS:
+            raise ValueError(f"Unknown control alignment mode: {self.control_align}")
         if self.trace_display not in {k for k, _ in TRACE_DISPLAY_MODES}:
             raise ValueError(f"Unknown trace display mode: {self.trace_display}")
 
@@ -286,6 +304,7 @@ class MultiSweepCache:
             position,
             processing.processing_mode,
             mode_key,
+            dark_baseline_cache_key(processing),
             processing.syringe_channel,
             processing.pulse_threshold_v,
         )
@@ -352,6 +371,7 @@ class EntryResult:
     epoch_condition: InfusionCondition | None = None
     epoch_z: Average | None = None
     ttl_info: TTLDiagnostics | None = None
+    dark_baseline: DarkBaselineInfo | None = None
 
     def display_values(self, signal: str) -> np.ndarray:
         return self.z_score if signal == "z" else self.dff
@@ -452,6 +472,7 @@ class MultiInfusionResult:
     drug_summaries: dict[str, DrugGroupSummary]
     subtracted_summaries: dict[str, DrugGroupSummary]
     warnings: list[str] = field(default_factory=list)
+    dark_baseline: DarkBaselineInfo | None = None
 
     def metadata(self) -> dict:
         entry_meta = []
@@ -488,6 +509,8 @@ class MultiInfusionResult:
                 }
             if er.ttl_info is not None:
                 item["ttl_diagnostics"] = er.ttl_info.metadata()
+            if er.dark_baseline is not None:
+                item["dark_baseline"] = er.dark_baseline.metadata()
             entry_meta.append(item)
 
         def _summary_meta(groups: dict[str, DrugGroupSummary]) -> dict:
@@ -509,27 +532,35 @@ class MultiInfusionResult:
 
         use_ctrl_bleach = self.params.analysis_mode == "bleach" and self.params.detrend_with_control
         ctrl_is_affine = use_ctrl_bleach and self.params.control_scaling == "affine"
+        ctrl_align_tag = (
+            "WaveSurfer onset t=0" if self.params.control_align == "sweep" else "1st infusion onset"
+        )
+        ctrl_align_desc = (
+            "aligned at WaveSurfer data onset (t = 0)"
+            if self.params.control_align == "sweep"
+            else "aligned on infusion-relative time (t - t_1st_infusion)"
+        )
         return {
             "parameters": asdict(self.params),
             "processing": asdict(self.processing),
             "model_label": (
-                f"Control full-sweep Double exp + offset ({self.params.reference_drug}, constrained affine)"
+                f"Control full-sweep Double exp + offset ({self.params.reference_drug}, constrained affine, {ctrl_align_tag})"
                 if ctrl_is_affine
                 else (
-                    f"Control full-sweep Double exp + offset ({self.params.reference_drug})"
+                    f"Control full-sweep Double exp + offset ({self.params.reference_drug}, {ctrl_align_tag})"
                     if use_ctrl_bleach
                     else BLEACH_MODEL_LABELS[self.params.model]
                 )
             ),
             "model_description": (
-                "Full-sweep non-increasing bi-exponential fitted on each mouse's Reference / Control sweep(s), "
-                "aligned on infusion-relative time (t - t_1st_infusion), and fitted via constrained affine scaling "
-                "F0(t) = a * B(t) + c (a >= 0, asymptote >= 0) on each treatment sweep's pre-infusion baseline."
+                f"Full-sweep non-increasing bi-exponential fitted on each mouse's Reference / Control sweep(s), "
+                f"{ctrl_align_desc}, and fitted via constrained affine scaling "
+                f"F0(t) = a * B(t) + c (a >= 0, F0(t) > 0 across sweep) on each treatment sweep's selected baseline window."
                 if ctrl_is_affine
                 else (
-                    "Full-sweep non-increasing bi-exponential fitted on each mouse's Reference / Control sweep(s), "
-                    "aligned on infusion-relative time (t - t_1st_infusion), and proportionally scaled to each treatment "
-                    "sweep's pre-infusion baseline."
+                    f"Full-sweep non-increasing bi-exponential fitted on each mouse's Reference / Control sweep(s), "
+                    f"{ctrl_align_desc}, and proportionally scaled to each treatment "
+                    f"sweep's selected baseline window."
                     if use_ctrl_bleach
                     else BLEACH_MODEL_DESCRIPTIONS[self.params.model]
                 )
@@ -545,6 +576,7 @@ class MultiInfusionResult:
             "entries": entry_meta,
             "drug_summaries": _summary_meta(self.drug_summaries),
             "subtracted_summaries": _summary_meta(self.subtracted_summaries),
+            "dark_baseline": self.dark_baseline.metadata() if self.dark_baseline is not None else None,
             "warnings": list(self.warnings),
         }
 
@@ -999,6 +1031,7 @@ def _bleach_entry_result(
         filter_edge=edge,
         bleach=bleach_res,
         ttl_info=inf_sweep.fp.ttl_info,
+        dark_baseline=inf_sweep.fp.dark_baseline,
     )
 
 
@@ -1018,6 +1051,10 @@ def compute_multi_infusions(
     enabled_entries = [e for e in entries if e.enabled]
     if not enabled_entries:
         raise ValueError("Add and enable at least one H5 recording before running the comparison.")
+
+    shared_dark: DarkBaselineInfo | None = None
+    if processing.dark_baseline_enabled:
+        shared_dark = resolve_dark_baseline(processing, params.fp_color, cancel=cancel, progress=progress)
 
     use_ctrl_bleach = params.analysis_mode == "bleach" and params.detrend_with_control
     effective_ctrl: str | None = None
@@ -1044,6 +1081,8 @@ def compute_multi_infusions(
         signal=params.signal,
         time_axis="infusion",
         smooth_s=params.smooth_s,
+        baseline_rel_start_s=params.baseline_rel_start_s,
+        baseline_rel_end_s=params.baseline_rel_end_s,
     )
 
     results_by_index: dict[int, EntryResult] = {}
@@ -1178,6 +1217,7 @@ def compute_multi_infusions(
                     epoch_condition=cond,
                     epoch_z=epoch_z,
                     ttl_info=inf_sweep.fp.ttl_info,
+                    dark_baseline=inf_sweep.fp.dark_baseline,
                 )
         except Cancelled:
             raise
@@ -1210,6 +1250,7 @@ def compute_multi_infusions(
                     syringe_intervals=inf_sweep.intervals,
                     raw_warnings=inf_sweep.warnings,
                     params=bleach_params,
+                    control_align=params.control_align,
                     cancel=cancel,
                     progress=progress,
                     condition_label=f"{clean_entry.mouse} · {clean_entry.drug}",
@@ -1257,6 +1298,7 @@ def compute_multi_infusions(
                     control_analyses=ctrls,
                     control_label=f"{clean_entry.mouse} · {effective_ctrl}",
                     control_scaling=params.control_scaling,
+                    control_align=params.control_align,
                     cancel=cancel,
                     progress=progress,
                     condition_label=f"{clean_entry.mouse} · {clean_entry.drug}",
@@ -1346,6 +1388,7 @@ def compute_multi_infusions(
             if w not in global_warnings:
                 global_warnings.append(w)
 
+    resolved_dark = next((er.dark_baseline for er in included_entries if er.dark_baseline is not None), shared_dark)
     return MultiInfusionResult(
         params=params,
         processing=processing,
@@ -1358,6 +1401,7 @@ def compute_multi_infusions(
         drug_summaries=drug_summaries,
         subtracted_summaries=subtracted_summaries,
         warnings=global_warnings,
+        dark_baseline=resolved_dark,
     )
 
 
@@ -1416,6 +1460,10 @@ def load_dataset(path: Path) -> tuple[list[InfusionEntry], MultiInfusionParamete
     processing.validate(validation_fs)
 
     warnings: list[str] = []
+    if processing.dark_baseline_enabled and processing.dark_baseline_path.strip():
+        dark_p = Path(processing.dark_baseline_path.strip())
+        if not dark_p.is_file():
+            warnings.append(f"Missing dark-environment baseline file: {dark_p}")
     entries: list[InfusionEntry] = []
     for idx, item in enumerate(raw.get("entries", []), 1):
         h5_path = Path(item["path"])

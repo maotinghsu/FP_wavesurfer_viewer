@@ -34,11 +34,14 @@ from .gonogo import (
 )
 from .infusion_bleach import BLEACH_SIGNALS, _interp_masked, smooth_trace
 from .infusion_multi import TRACE_DISPLAY_MODES, suggest_mouse_and_drug
+from .pipeline import dark_baseline_cache_key, resolve_dark_baseline
 from .processing import (
     Cancelled,
+    DarkBaselineInfo,
     Parameters,
     Processed,
     TTLDiagnostics,
+    apply_dark_baseline,
     checkpoint,
     demodulate,
     extract_interleaved_ttl,
@@ -258,6 +261,7 @@ class GoNoGoSweepCache:
             position,
             processing.processing_mode,
             mode_key,
+            dark_baseline_cache_key(processing),
             processing.alignment_channel,
             processing.syringe_channel,
             processing.pulse_threshold_v,
@@ -320,6 +324,17 @@ class GoNoGoSweepCache:
                 green_enabled=False,
             )
             processed = demodulate(sig, recording.fs, demod_params, cancel, progress)
+
+        if processing.dark_baseline_enabled:
+            dark_info = resolve_dark_baseline(
+                processing,
+                fp_color,
+                expected_units=raw.channel_unit(fp_color),
+                cancel=cancel,
+                progress=progress,
+            )
+            if dark_info is not None:
+                processed = apply_dark_baseline(processed, dark_info)
 
         if processing.bleach_detrend:
             processed = replace(
@@ -457,6 +472,7 @@ class MultiGoNoGoResult:
     within_mouse: dict[tuple[str, str, str], MouseGoNoGoCategoryTrace]
     cohort: dict[tuple[str, str], CohortGoNoGoCategorySummary]
     warnings: list[str] = field(default_factory=list)
+    dark_baseline: DarkBaselineInfo | None = None
 
     def metadata(self) -> dict:
         entry_meta = []
@@ -511,6 +527,7 @@ class MultiGoNoGoResult:
             "phases": self.phases,
             "time_grid_samples": len(self.time_s),
             "output_hz": self.output_hz,
+            "dark_baseline": self.dark_baseline.metadata() if self.dark_baseline is not None else None,
             "warnings": self.warnings,
             "cohort": cohort_meta,
             "entries": entry_meta,
@@ -547,6 +564,9 @@ def compute_multi_gonogo(
     if not entries:
         raise ValueError("Add at least one Go/NoGo H5 recording first.")
     checkpoint(cancel)
+    shared_dark: DarkBaselineInfo | None = None
+    if processing.dark_baseline_enabled:
+        shared_dark = resolve_dark_baseline(processing, params.fp_color, cancel=cancel, progress=progress)
     cache = cache if cache is not None else GoNoGoSweepCache()
     recordings_map = dict(recordings or {})
 
@@ -628,6 +648,8 @@ def compute_multi_gonogo(
                 raise ValueError("No eligible Go/NoGo or voluntary lick FP epochs in this sweep.")
 
             entry_warnings = list(loaded.raw.warnings) + list(loaded.session.warnings)
+            if loaded.processed.dark_baseline is not None and loaded.processed.dark_baseline.warnings:
+                entry_warnings.extend(loaded.processed.dark_baseline.warnings)
             if not loaded.alignment.usable:
                 entry_warnings.append(f"Session timing unresolved ({loaded.alignment.reason}); only native piezo available.")
             entry_results.append(GoNoGoEntryResult(
@@ -810,6 +832,7 @@ def compute_multi_gonogo(
         within_mouse=within_mouse,
         cohort=cohort,
         warnings=warnings,
+        dark_baseline=shared_dark,
     )
 
 
@@ -870,6 +893,10 @@ def load_gonogo_dataset(path: Path) -> tuple[list[GoNoGoEntry], MultiGoNoGoParam
     processing.validate(validation_fs)
 
     warnings: list[str] = []
+    if processing.dark_baseline_enabled and processing.dark_baseline_path.strip():
+        dark_p = Path(processing.dark_baseline_path.strip())
+        if not dark_p.is_file():
+            warnings.append(f"Missing dark-environment baseline file: {dark_p}")
     entries: list[GoNoGoEntry] = []
     for idx, item in enumerate(raw.get("entries", []), 1):
         h5_path = Path(item["path"])

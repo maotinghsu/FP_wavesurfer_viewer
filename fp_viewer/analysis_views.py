@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Sequence
 
 import numpy as np
@@ -10,6 +11,7 @@ from PySide6 import QtCore, QtWidgets as W
 import pyqtgraph as pg
 
 from .channels import channel_label, read_channel_traces
+from .data import inspect_h5
 from .epochs import BASELINE_MODES
 from .gonogo import (
     GONOGO_CATEGORIES,
@@ -17,12 +19,20 @@ from .gonogo import (
     GoNoGoAnalysis,
     GoNoGoParameters,
 )
-from .infusions import CONDITIONS, INFUSION_BASELINE_MODES, INFUSION_EPOCH_MODES, InfusionParameters
+from .infusions import (
+    CONDITIONS,
+    INFUSION_BASELINE_MODES,
+    INFUSION_EPOCH_MODES,
+    SWEEP_MULTI_INFUSION_PALETTE,
+    InfusionParameters,
+    SweepMultiInfusionAnalysis,
+    SweepMultiInfusionParameters,
+)
 from .infusion_bleach import (BASELINE_WINDOW_MODES, BLEACH_MODELS, BLEACH_SIGNALS,
                               TIME_AXIS_MODES, InfusionBleachAnalysis, InfusionBleachComparison,
                               InfusionBleachComparisonParameters, InfusionBleachParameters)
 from .licks import LICK_GROUPS, LickAnalysis, LickParameters
-from .processing import Cancelled, checkpoint
+from .processing import Cancelled, DarkBaselineInfo, checkpoint
 from .rewards import RewardAnalysis, RewardParameters
 from .tones import TONE_DURATION_S, TONE_GROUPS, ToneParameters
 
@@ -41,6 +51,207 @@ def exclusion_summary(rows, use_z=False):
     statuses = Counter(row.get("z_status", row["fp_status"]) if use_z else row["fp_status"] for row in rows)
     return ", ".join(f"{count} {status.replace('_', ' ')}"
                      for status, count in statuses.items() if status != "included")
+
+
+class DarkBaselineSelector(W.QWidget):
+    """Compact selector for an optional dark-environment baseline H5 file and subtraction toggle."""
+    changed = QtCore.Signal()
+
+    def __init__(
+        self,
+        enabled: bool = False,
+        path: str = "",
+        sweep: str = "",
+        default_dir: Path | str | None = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._path: str = ""
+        self._default_dir: Path | None = Path(default_dir) if default_dir else None
+        self._updating = False
+
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(3)
+
+        self.enabled_check = W.QCheckBox("Subtract dark env baseline")
+        self.enabled_check.setToolTip(
+            "Read a short WaveSurfer H5 recorded in a dark environment (same FP protocol), "
+            "extract its interior mean using the active method, and subtract it from the FP envelope before analysis."
+        )
+        self.enabled_check.toggled.connect(self._on_changed)
+        layout.addWidget(self.enabled_check)
+
+        file_row = W.QHBoxLayout()
+        file_row.setContentsMargins(0, 0, 0, 0)
+        file_row.setSpacing(4)
+        self.path_edit = W.QLineEdit()
+        self.path_edit.setReadOnly(True)
+        self.path_edit.setPlaceholderText("No dark baseline H5…")
+        self.browse_button = W.QPushButton("Browse…")
+        self.browse_button.clicked.connect(self._browse)
+        self.clear_button = W.QPushButton("×")
+        self.clear_button.setFixedWidth(24)
+        self.clear_button.setToolTip("Clear dark-environment baseline file")
+        self.clear_button.clicked.connect(self.clear)
+        file_row.addWidget(self.path_edit, 1)
+        file_row.addWidget(self.browse_button)
+        file_row.addWidget(self.clear_button)
+        layout.addLayout(file_row)
+
+        self.sweep_combo = W.QComboBox()
+        self.sweep_combo.setToolTip("Sweep inside the dark-environment baseline H5 file.")
+        self.sweep_combo.currentIndexChanged.connect(self._on_changed)
+        self.sweep_combo.hide()
+        layout.addWidget(self.sweep_combo)
+
+        self.status_label = W.QLabel()
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("color:#556b7a;font-size:11px;")
+        self.status_label.hide()
+        layout.addWidget(self.status_label)
+
+        self.set_values(enabled, path, sweep)
+
+    def set_default_dir(self, directory: Path | str | None) -> None:
+        self._default_dir = Path(directory) if directory else None
+
+    def is_enabled(self) -> bool:
+        return bool(self.enabled_check.isChecked())
+
+    def file_path(self) -> str:
+        return self._path
+
+    def sweep_name(self) -> str:
+        if self.sweep_combo.count() > 0:
+            data = self.sweep_combo.currentData()
+            return str(data) if data else ""
+        return ""
+
+    def _populate_sweeps(self, path_str: str, preferred_sweep: str = "") -> None:
+        self.sweep_combo.clear()
+        if not path_str:
+            self.sweep_combo.hide()
+            return
+        p = Path(path_str)
+        if not p.is_file():
+            if preferred_sweep:
+                self.sweep_combo.addItem(preferred_sweep, preferred_sweep)
+            self.sweep_combo.hide()
+            self.status_label.setText(f"Missing file: {p.name}")
+            self.status_label.show()
+            return
+        try:
+            rec = inspect_h5(p)
+        except (OSError, ValueError) as exc:
+            self.sweep_combo.hide()
+            self.status_label.setText(f"Unreadable H5: {exc}")
+            self.status_label.show()
+            return
+        for sw in rec.sweeps:
+            dur = sw.samples / rec.fs
+            self.sweep_combo.addItem(f"{sw.name} ({dur:.1f} s)", sw.name)
+        idx = self.sweep_combo.findData(preferred_sweep) if preferred_sweep else 0
+        self.sweep_combo.setCurrentIndex(max(0, idx))
+        self.sweep_combo.setVisible(len(rec.sweeps) > 1)
+        if not self.status_label.text().startswith("Subtracted:"):
+            self.status_label.hide()
+
+    def set_values(self, enabled: bool, path: str, sweep: str = "") -> None:
+        self._updating = True
+        try:
+            self._path = (path or "").strip()
+            if self._path:
+                p = Path(self._path)
+                self.path_edit.setText(p.name)
+                self.path_edit.setToolTip(str(p))
+            else:
+                self.path_edit.clear()
+                self.path_edit.setToolTip("")
+            self.clear_button.setEnabled(bool(self._path))
+            self.enabled_check.setChecked(bool(enabled))
+            self.status_label.clear()
+            self.status_label.hide()
+            self._populate_sweeps(self._path, sweep or "")
+        finally:
+            self._updating = False
+
+    def set_file(self, path: Path | str, *, enable: bool = True, sweep: str = "") -> None:
+        clean = str(Path(path).resolve()) if path else ""
+        self._updating = True
+        try:
+            self._path = clean
+            if clean:
+                p = Path(clean)
+                self.path_edit.setText(p.name)
+                self.path_edit.setToolTip(str(p))
+                if enable:
+                    self.enabled_check.setChecked(True)
+            else:
+                self.path_edit.clear()
+                self.path_edit.setToolTip("")
+                self.enabled_check.setChecked(False)
+            self.clear_button.setEnabled(bool(clean))
+            self.status_label.clear()
+            self.status_label.hide()
+            self._populate_sweeps(clean, sweep)
+        finally:
+            self._updating = False
+        self.changed.emit()
+
+    def clear(self) -> None:
+        if not self._path and not self.enabled_check.isChecked():
+            return
+        self.set_values(False, "", "")
+        self.changed.emit()
+
+    def _browse(self) -> None:
+        start = ""
+        if self._path and Path(self._path).parent.exists():
+            start = str(Path(self._path).parent)
+        elif self._default_dir and self._default_dir.exists():
+            start = str(self._default_dir)
+        selected, _ = W.QFileDialog.getOpenFileName(
+            self,
+            "Select dark-environment baseline H5",
+            start,
+            "WaveSurfer H5 (*.h5);;All files (*)",
+        )
+        if not selected:
+            return
+        self.set_file(selected, enable=True)
+
+    def set_result_info(self, infos: Sequence[DarkBaselineInfo | None] | DarkBaselineInfo | None) -> None:
+        if infos is None:
+            items: list[DarkBaselineInfo] = []
+        elif isinstance(infos, DarkBaselineInfo):
+            items = [infos]
+        else:
+            items = [x for x in infos if x is not None]
+        if not items:
+            if not self._path or Path(self._path).is_file():
+                self.status_label.clear()
+                self.status_label.hide()
+            return
+        if len(items) == 1:
+            info = items[0]
+            text = f"Subtracted: {info.short_summary()} ({info.duration_s:.1f} s)"
+        else:
+            parts = [f"{info.fp_color.capitalize()} {info.short_summary()}" for info in items]
+            text = "Subtracted: " + ", ".join(parts)
+        tip_lines = [
+            f"{info.fp_color.capitalize()} ch {info.fp_channel}: mean={info.mean:.6g}, SD={info.sd:.4g}, "
+            f"median={info.median:.6g} {info.units} ({info.sample_count:,} samples from {Path(info.source_h5).name} · {info.sweep_name})"
+            for info in items
+        ]
+        self.status_label.setText(text)
+        self.status_label.setToolTip("\n".join(tip_lines))
+        self.status_label.show()
+
+    def _on_changed(self, *_) -> None:
+        if self._updating:
+            return
+        self.changed.emit()
 
 
 class RewardPanel(W.QWidget):
@@ -487,7 +698,13 @@ def _add_syringe_markers(
 
 
 def _update_bleach_baseline_controls(panel):
-    manual = panel.baseline_window.currentData() == "manual"
+    mode = panel.baseline_window.currentData()
+    rel = mode == "before_infusion"
+    manual = mode == "manual"
+    panel._baseline_start_stack.setCurrentIndex(1 if rel else 0)
+    panel._baseline_end_stack.setCurrentIndex(1 if rel else 0)
+    panel._baseline_start_label.setText("Pre start" if rel else "Start")
+    panel._baseline_end_label.setText("Pre end" if rel else "End")
     panel.baseline_end.setEnabled(manual)
     if manual:
         panel.baseline_start.setToolTip("Manual baseline start time in WaveSurfer sweep seconds.")
@@ -522,6 +739,8 @@ def _populate_bleach_controls(panel, params, apply_text: str):
     panel.signal.setCurrentIndex(max(0, panel.signal.findData(params.signal)))
 
     panel.baseline_window = W.QComboBox()
+    panel.baseline_window.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    panel.baseline_window.setMinimumContentsLength(10)
     for key, label in BASELINE_WINDOW_MODES:
         panel.baseline_window.addItem(label, key)
     panel.baseline_window.setCurrentIndex(max(0, panel.baseline_window.findData(params.baseline_window)))
@@ -529,6 +748,22 @@ def _populate_bleach_controls(panel, params, apply_text: str):
     panel.baseline_start = number(params.baseline_start_s, 0.0, 86400.0, " s", 2)
     panel.baseline_end = number(params.baseline_end_s, 0.01, 86400.0, " s", 2)
     panel.baseline_end.setToolTip("Manual baseline end time in WaveSurfer sweep seconds.")
+    panel.baseline_rel_start = number(params.baseline_rel_start_s, -86400.0, -0.01, " s", 2)
+    panel.baseline_rel_start.setToolTip(
+        "Baseline start relative to 1st infusion onset (negative seconds, e.g. −600 s = 10 min before 1st infusion)."
+    )
+    panel.baseline_rel_end = number(params.baseline_rel_end_s, -86400.0, 0.0, " s", 2)
+    panel.baseline_rel_end.setToolTip(
+        "Baseline end relative to 1st infusion onset (0 s = at 1st infusion onset; e.g. −30 s stops 30 s before infusion)."
+    )
+    panel._baseline_start_stack = W.QStackedWidget()
+    panel._baseline_start_stack.addWidget(panel.baseline_start)
+    panel._baseline_start_stack.addWidget(panel.baseline_rel_start)
+    panel._baseline_end_stack = W.QStackedWidget()
+    panel._baseline_end_stack.addWidget(panel.baseline_end)
+    panel._baseline_end_stack.addWidget(panel.baseline_rel_end)
+    panel._baseline_start_label = W.QLabel("Start")
+    panel._baseline_end_label = W.QLabel("End")
 
     panel.time_axis = W.QComboBox()
     for key, label in TIME_AXIS_MODES:
@@ -545,13 +780,12 @@ def _populate_bleach_controls(panel, params, apply_text: str):
     for col, (label, widget) in enumerate((("Model", panel.model), ("FP", panel.color), ("Display", panel.signal))):
         form.addWidget(W.QLabel(label), 0, col * 2)
         form.addWidget(widget, 0, col * 2 + 1)
-    for col, (label, widget) in enumerate((
-        ("Baseline", panel.baseline_window),
-        ("Start", panel.baseline_start),
-        ("End", panel.baseline_end),
-    )):
-        form.addWidget(W.QLabel(label), 1, col * 2)
-        form.addWidget(widget, 1, col * 2 + 1)
+    form.addWidget(W.QLabel("Baseline"), 1, 0)
+    form.addWidget(panel.baseline_window, 1, 1)
+    form.addWidget(panel._baseline_start_label, 1, 2)
+    form.addWidget(panel._baseline_start_stack, 1, 3)
+    form.addWidget(panel._baseline_end_label, 1, 4)
+    form.addWidget(panel._baseline_end_stack, 1, 5)
     form.addWidget(W.QLabel("X axis"), 2, 0)
     form.addWidget(panel.time_axis, 2, 1)
     form.addWidget(W.QLabel("Smooth"), 2, 2)
@@ -564,7 +798,7 @@ def _populate_bleach_controls(panel, params, apply_text: str):
     panel.baseline_window.currentIndexChanged.connect(lambda *_: _update_bleach_baseline_controls(panel))
     for combo in (panel.model, panel.color, panel.signal, panel.baseline_window, panel.time_axis):
         combo.currentIndexChanged.connect(lambda *_: panel.changed.emit())
-    for spinbox in (panel.baseline_start, panel.baseline_end, panel.smooth):
+    for spinbox in (panel.baseline_start, panel.baseline_end, panel.baseline_rel_start, panel.baseline_rel_end, panel.smooth):
         spinbox.valueChanged.connect(lambda *_: panel.changed.emit())
 
 
@@ -614,9 +848,9 @@ class InfusionBleachComparisonPanel(W.QWidget):
 
         self.graphics = pg.GraphicsLayoutWidget()
         self.graphics.setBackground("w")
-        self.graphics.setMinimumHeight(250)
+        self.graphics.setMinimumHeight(215)
         self.graphics.ci.setContentsMargins(2, 2, 2, 2)
-        self.graphics.ci.setSpacing(4)
+        self.graphics.ci.setSpacing(2)
         plot_scroll = W.QScrollArea()
         plot_scroll.setWidgetResizable(True)
         plot_scroll.setFrameShape(W.QFrame.Shape.NoFrame)
@@ -705,6 +939,8 @@ class InfusionBleachComparisonPanel(W.QWidget):
             time_axis=self.time_axis.currentData(),
             smooth_s=self.smooth.value(),
             show_difference=self.show_difference.isChecked(),
+            baseline_rel_start_s=self.baseline_rel_start.value(),
+            baseline_rel_end_s=self.baseline_rel_end.value(),
         )
         params.validate()
         return params
@@ -1264,9 +1500,9 @@ class InfusionBleachPanel(W.QWidget):
 
         self.graphics = pg.GraphicsLayoutWidget()
         self.graphics.setBackground("w")
-        self.graphics.setMinimumHeight(250)
+        self.graphics.setMinimumHeight(215)
         self.graphics.ci.setContentsMargins(2, 2, 2, 2)
-        self.graphics.ci.setSpacing(4)
+        self.graphics.ci.setSpacing(2)
         plot_scroll = W.QScrollArea()
         plot_scroll.setWidgetResizable(True)
         plot_scroll.setFrameShape(W.QFrame.Shape.NoFrame)
@@ -1327,6 +1563,8 @@ class InfusionBleachPanel(W.QWidget):
             signal=self.signal.currentData(),
             time_axis=self.time_axis.currentData(),
             smooth_s=self.smooth.value(),
+            baseline_rel_start_s=self.baseline_rel_start.value(),
+            baseline_rel_end_s=self.baseline_rel_end.value(),
         )
         params.validate()
         return params
@@ -1458,6 +1696,524 @@ class InfusionBleachPanel(W.QWidget):
             if plot.vb.sceneBoundingRect().contains(event.scenePos()):
                 x = plot.vb.mapSceneToView(event.scenePos()).x()
                 self.seek_requested.emit(self.time_origin_s + x)
+                return
+
+
+class SweepMultiInfusionPanel(W.QWidget):
+    """Single-sweep multiple-infusion analysis panel aligned to native syringe pump onsets."""
+
+    requested = QtCore.Signal()
+    changed = QtCore.Signal()
+    display_changed = QtCore.Signal()
+    seek_requested = QtCore.Signal(float)
+
+    def __init__(self, params: SweepMultiInfusionParameters, parent=None):
+        super().__init__(parent)
+        self.result: SweepMultiInfusionAnalysis | None = None
+        self.current_time = 0.0
+        self._inspected_onset_s: float | None = None
+        self._individual_curves: list[pg.PlotDataItem] = []
+        self._neighbor_items: list[tuple[pg.PlotItem, object]] = []
+
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
+
+        self.controls = W.QWidget()
+        form = W.QGridLayout(self.controls)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(6)
+        form.setVerticalSpacing(3)
+
+        self.pre = number(params.pre_s, 0.01, 7200.0, " s")
+        self.pre.setToolTip("Pre-infusion baseline period before each syringe onset (default 60 s = 1 min).")
+        self.post = number(params.post_s, 0.01, 7200.0, " s")
+        self.post.setToolTip("Post-infusion recording period after each syringe onset (default 600 s = 10 min).")
+
+        self.color = W.QComboBox()
+        self.color.addItem("Red", "red")
+        self.color.addItem("Green", "green")
+        self.color.setCurrentIndex(max(0, self.color.findData(params.fp_color)))
+
+        self.signal = W.QComboBox()
+        for label, value in (("ΔF/F₀ (%)", "dff"), ("Z-score", "z")):
+            self.signal.addItem(label, value)
+        self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
+
+        self.baseline_mode = W.QComboBox()
+        self.baseline_mode.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.baseline_mode.setMinimumContentsLength(7)
+        for key, label, desc in INFUSION_BASELINE_MODES:
+            self.baseline_mode.addItem(label, key)
+            self.baseline_mode.setItemData(self.baseline_mode.count() - 1, desc, QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.baseline_mode.setCurrentIndex(max(0, self.baseline_mode.findData(params.baseline_mode)))
+
+        self.smooth = number(params.smooth_s, 0.0, 600.0, " s", 1)
+        self.smooth.setSpecialValueText("Off")
+        self.smooth.setToolTip("Optional centered moving-average display smoothing (never alters F₀ fits or Z-score baselines).")
+
+        self.allow_overlap = W.QCheckBox("Allow overlap")
+        self.allow_overlap.setChecked(params.allow_overlap)
+        self.allow_overlap.setToolTip(
+            "Allow a baseline window to overlap the previous infusion's recording period "
+            "and allow recording periods to extend past subsequent infusions."
+        )
+
+        self.apply_button = W.QPushButton("Update infusions")
+        self.apply_button.clicked.connect(self.requested.emit)
+
+        for col, (lbl, ctrl) in enumerate((
+            ("Baseline", self.pre),
+            ("Recording", self.post),
+            ("FP", self.color),
+            ("Display", self.signal),
+        )):
+            form.addWidget(W.QLabel(lbl), 0, col * 2)
+            form.addWidget(ctrl, 0, col * 2 + 1)
+
+        form.addWidget(W.QLabel("Baseline fit"), 1, 0)
+        form.addWidget(self.baseline_mode, 1, 1)
+        form.addWidget(W.QLabel("Smooth"), 1, 2)
+        form.addWidget(self.smooth, 1, 3)
+        form.addWidget(self.allow_overlap, 1, 4, 1, 2)
+        form.addWidget(self.apply_button, 1, 6, 1, 2)
+        for col in (1, 3, 5, 7):
+            form.setColumnStretch(col, 1)
+
+        for ctrl in (self.pre, self.post, self.smooth):
+            ctrl.valueChanged.connect(lambda *_: self.changed.emit())
+        for combo in (self.color, self.signal, self.baseline_mode):
+            combo.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        self.allow_overlap.toggled.connect(lambda *_: self.changed.emit())
+        layout.addWidget(self.controls)
+
+        view_row = W.QHBoxLayout()
+        view_row.setContentsMargins(0, 0, 0, 0)
+        view_row.setSpacing(6)
+        self.show_individual = W.QCheckBox("Individual")
+        self.show_individual.setChecked(params.show_individual)
+        self.show_individual.setToolTip("Overlay individual infusion traces alongside Mean ± SEM.")
+        self.show_individual.toggled.connect(self._display_option_changed)
+        view_row.addWidget(self.show_individual)
+
+        view_row.addWidget(W.QLabel("Trace"))
+        self.trace_mode = W.QComboBox()
+        for key, label in (("smoothed", "Smoothed"), ("raw", "Before smoothing"), ("both", "Overlay both")):
+            self.trace_mode.addItem(label, key)
+        self.trace_mode.setCurrentIndex(max(0, self.trace_mode.findData(params.trace_display)))
+        self.trace_mode.setEnabled(False)
+        self.trace_mode.setToolTip("Set Smooth > 0 s and update to switch between smoothed and before-smoothing traces.")
+        self.trace_mode.currentIndexChanged.connect(self._display_option_changed)
+        view_row.addWidget(self.trace_mode)
+
+        view_row.addWidget(W.QLabel("Inspect"))
+        self.events = W.QComboBox()
+        self.events.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.events.setMinimumContentsLength(12)
+        self.events.setEnabled(False)
+        self.events.currentIndexChanged.connect(self._inspect)
+        view_row.addWidget(self.events, 1)
+
+        self.seek_button = W.QPushButton("Seek onset")
+        self.seek_button.setEnabled(False)
+        self.seek_button.setToolTip("Jump playback cursor and cameras to the inspected infusion onset.")
+        self.seek_button.clicked.connect(self._seek_inspected_onset)
+        view_row.addWidget(self.seek_button)
+        layout.addLayout(view_row)
+
+        self.summary = W.QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.summary.setSizePolicy(W.QSizePolicy.Policy.Preferred, W.QSizePolicy.Policy.Minimum)
+        layout.addWidget(self.summary)
+
+        self.graphics = pg.GraphicsLayoutWidget()
+        self.graphics.setBackground("w")
+        self.graphics.setMinimumHeight(215)
+        self.graphics.ci.setContentsMargins(2, 2, 2, 2)
+        self.graphics.ci.setSpacing(2)
+        plot_scroll = W.QScrollArea()
+        plot_scroll.setWidgetResizable(True)
+        plot_scroll.setFrameShape(W.QFrame.Shape.NoFrame)
+        plot_scroll.setWidget(self.graphics)
+        layout.addWidget(plot_scroll, 1)
+
+        self.mean_plot = self.graphics.addPlot(row=0, col=0)
+        self.fit_plot = self.graphics.addPlot(row=1, col=0)
+        self.fit_plot.setXLink(self.mean_plot)
+        self.mean_plot.hideAxis("bottom")
+
+        legend_bg = dict(
+            brush=pg.mkBrush(255, 255, 255, 215),
+            pen=pg.mkPen("#d5dfe6"),
+            verSpacing=-4,
+            horSpacing=8,
+            labelTextSize="8pt",
+        )
+        self.mean_plot.addLegend(offset=(-6, 2), colCount=6, **legend_bg)
+        self.fit_plot.addLegend(offset=(-6, 2), colCount=2, **legend_bg)
+
+        self.cursors: list[pg.InfiniteLine] = []
+        for plot in (self.mean_plot, self.fit_plot):
+            plot.showGrid(x=True, y=True, alpha=0.18)
+            plot.getAxis("bottom").enableAutoSIPrefix(False)
+            plot.getAxis("left").setWidth(59)
+            plot.getAxis("left").enableAutoSIPrefix(False)
+            onset_line = pg.InfiniteLine(
+                pos=0, angle=90, pen=pg.mkPen("#d17a20", width=1.2, style=QtCore.Qt.PenStyle.DashLine)
+            )
+            onset_line.setZValue(-8)
+            plot.addItem(onset_line, ignoreBounds=True)
+            cursor = pg.InfiniteLine(0, angle=90, pen=pg.mkPen("#d14648", width=1), movable=False)
+            cursor.hide()
+            plot.addItem(cursor, ignoreBounds=True)
+            self.cursors.append(cursor)
+
+        self.mean_plot.addItem(
+            pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#777777", style=QtCore.Qt.PenStyle.DashLine)),
+            ignoreBounds=True,
+        )
+        self.mean_baseline_region = pg.LinearRegionItem(
+            (0, 0), movable=False, brush=(230, 176, 60, 26), pen=pg.mkPen(None)
+        )
+        self.mean_baseline_region.setZValue(-10)
+        self.mean_plot.addItem(self.mean_baseline_region, ignoreBounds=True)
+
+        self.fit_baseline_region = pg.LinearRegionItem(
+            (0, 0), movable=False, brush=(230, 176, 60, 32), pen=pg.mkPen(None)
+        )
+        self.fit_baseline_region.setZValue(-10)
+        self.fit_plot.addItem(self.fit_baseline_region, ignoreBounds=True)
+
+        self.fit_pulse_region = pg.LinearRegionItem(
+            (0, 0), movable=False, brush=(239, 155, 56, 48), pen=pg.mkPen(None)
+        )
+        self.fit_pulse_region.setZValue(-9)
+        self.fit_plot.addItem(self.fit_pulse_region, ignoreBounds=True)
+
+        self.mean_plot.setLabel("left", "ΔF/F₀ (%)")
+        self.fit_plot.setLabel("left", "Extracted FP")
+        self.fit_plot.setLabel("bottom", "Time from infusion onset", units="s")
+
+        self.raw_mean_curve = self.mean_plot.plot(pen=pg.mkPen((20, 126, 136, 95), width=1.1))
+        self.raw_mean_curve.setZValue(4)
+        self.mean_curve = self.mean_plot.plot(pen=pg.mkPen("#147e88", width=2.2))
+        self.mean_curve.setZValue(6)
+        self.lower = self.mean_plot.plot(pen=pg.mkPen((0, 0, 0, 0)))
+        self.upper = self.mean_plot.plot(pen=pg.mkPen((0, 0, 0, 0)))
+        self.band = pg.FillBetweenItem(self.lower, self.upper, brush=(20, 126, 136, 45))
+        self.band.setZValue(3)
+        self.mean_plot.addItem(self.band)
+
+        self.envelope = self.fit_plot.plot(name="Envelope", pen=pg.mkPen("#425969", width=1.1))
+        self.f0 = self.fit_plot.plot(name="Fitted F₀", pen=pg.mkPen("#c86d1f", width=2.0))
+        for curve in (self.raw_mean_curve, self.mean_curve, self.lower, self.upper, self.envelope, self.f0):
+            curve.setDownsampling(auto=True, method="peak")
+            curve.setClipToView(True)
+
+        self.graphics.scene().sigMouseClicked.connect(self._clicked)
+        self.clear()
+
+    def parameters(self) -> SweepMultiInfusionParameters:
+        params = SweepMultiInfusionParameters(
+            pre_s=self.pre.value(),
+            post_s=self.post.value(),
+            fp_color=self.color.currentData(),
+            signal=self.signal.currentData(),
+            baseline_mode=self.baseline_mode.currentData(),
+            allow_overlap=self.allow_overlap.isChecked(),
+            smooth_s=self.smooth.value(),
+            show_individual=self.show_individual.isChecked(),
+            trace_display=self.trace_mode.currentData() or "smoothed",
+        )
+        params.validate()
+        return params
+
+    def set_sweep_bleach_active(self, active: bool) -> None:
+        self.baseline_mode.setEnabled(not active)
+        self.baseline_mode.setToolTip(
+            "Whole-sweep exponential bleach detrending is enabled in Processing; each infusion uses constant "
+            "pre-infusion mean baseline (0%). Uncheck 'Exp bleach detrend (events)' to choose a per-infusion baseline model."
+            if active else ""
+        )
+
+    def _clear_individual_curves(self) -> None:
+        for curve in self._individual_curves:
+            self.mean_plot.removeItem(curve)
+        self._individual_curves.clear()
+
+    def clear(self, message="Load a recording with syringe pump pulses to analyze multiple infusions."):
+        self.result = None
+        self._inspected_onset_s = None
+        self.trace_mode.setEnabled(False)
+        self._clear_individual_curves()
+        for curve in (self.raw_mean_curve, self.mean_curve, self.lower, self.upper, self.envelope, self.f0):
+            curve.setData([], [])
+        for region in (self.mean_baseline_region, self.fit_baseline_region, self.fit_pulse_region):
+            region.setRegion((0, 0))
+            region.hide()
+        _clear_plot_items(self._neighbor_items)
+        for cursor in self.cursors:
+            cursor.hide()
+        self.mean_plot.legend.clear()
+        self.fit_plot.legend.clear()
+        self.mean_plot.setTitle("Syringe-aligned multiple infusions")
+        self.fit_plot.setTitle("Inspected infusion baseline")
+        with QtCore.QSignalBlocker(self.events):
+            self.events.clear()
+            self.events.setEnabled(False)
+        self.seek_button.setEnabled(False)
+        self.summary.setText(message)
+        self.summary.setToolTip("")
+
+    def _display_option_changed(self, *_) -> None:
+        if self.result is not None:
+            self.result.params = replace(
+                self.result.params,
+                show_individual=self.show_individual.isChecked(),
+                trace_display=self.trace_mode.currentData() or "smoothed",
+            )
+            self._update_mean_view(fit_y=True)
+        self.display_changed.emit()
+
+    def _event_label(self, row: dict) -> str:
+        use_z = self.result is not None and self.result.z is not None
+        status = row.get("z_status", row["fp_status"]) if use_z else row["fp_status"]
+        status_text = status.replace("_", " ")
+        overlap = row.get("overlaps_prev_recording") or row.get("overlaps_next_baseline") or row.get("contains_next_onset")
+        tag = f"{status_text}, overlap" if (status == "included" and overlap) else status_text
+        return f"Inf {row['event']} · {row['onset_s']:.2f} s · {tag}"
+
+    def display(self, result: SweepMultiInfusionAnalysis) -> None:
+        self.result = result
+        self.trace_mode.setEnabled(result.smoothed_display is not None)
+        with QtCore.QSignalBlocker(self.events):
+            self.events.clear()
+            for row in result.events:
+                self.events.addItem(self._event_label(row), row)
+        self.events.setEnabled(self.events.count() > 0)
+        self.seek_button.setEnabled(self.events.count() > 0)
+
+        self._update_mean_view(fit_y=False)
+        self._inspect(fit_y=False)
+
+        use_z = result.z is not None
+        metric = "FP z-score" if use_z else "ΔF/F₀ (%)"
+        included = len(result.display.numbers)
+        detected = sum(1 for row in result.events if row["onset_s"] > 0.0)
+        bleach_note = (
+            "Whole-sweep exp bleach detrend + pre-infusion mean"
+            if result.sweep_bleach_detrend
+            else dict((k, lbl) for k, lbl, _ in INFUSION_BASELINE_MODES).get(result.effective_baseline_mode, result.effective_baseline_mode)
+        )
+        header = (
+            f"{result.params.fp_color.capitalize()} {metric} ± SEM · {included}/{detected} infusions · "
+            f"Baseline [−{result.params.pre_s:g}, 0) s, Recording [0, +{result.params.post_s:g}] s · {bleach_note}"
+        )
+        self.summary.setText(header + (f"\n{result.message}" if result.message else ""))
+        excl = exclusion_summary(result.events, use_z)
+        tip_lines = [
+            f"{result.source_h5.name} · {result.sweep_name} · Syringe ch {result.syringe_channel}",
+            result.baseline_method,
+        ]
+        if excl:
+            tip_lines.append("Exclusions: " + excl)
+        self.summary.setToolTip("\n".join(tip_lines))
+        self.fit()
+
+    def _update_mean_view(self, fit_y: bool = False) -> None:
+        res = self.result
+        if res is None:
+            return
+        use_z = res.z is not None
+        metric = "FP z-score" if use_z else "ΔF/F₀ (%)"
+        raw_avg = res.display
+        sm_avg = res.smoothed_display
+        mode = self.trace_mode.currentData() or "smoothed"
+        use_smoothed = sm_avg is not None and mode in ("smoothed", "both")
+        active_avg = sm_avg if use_smoothed else raw_avg
+        n = len(active_avg.numbers)
+        detected = sum(1 for row in res.events if row["onset_s"] > 0.0)
+
+        self.mean_plot.setLabel("left", metric)
+        self.mean_plot.setTitle(f"{res.params.fp_color.capitalize()} {metric} ± SEM · {n}/{detected} infusions")
+        self.mean_baseline_region.setRegion((-res.params.pre_s, 0.0))
+        self.mean_baseline_region.show()
+
+        self._clear_individual_curves()
+        self.mean_plot.legend.clear()
+
+        if self.show_individual.isChecked() and n > 0:
+            show_each_legend = n <= 8
+            for idx, (num, trace) in enumerate(zip(active_avg.numbers, active_avg.trials)):
+                base_col = pg.mkColor(SWEEP_MULTI_INFUSION_PALETTE[idx % len(SWEEP_MULTI_INFUSION_PALETTE)])
+                base_col.setAlpha(155 if n <= 6 else 110)
+                curve = self.mean_plot.plot(
+                    res.time_s,
+                    trace,
+                    pen=pg.mkPen(base_col, width=1.15),
+                    connect="finite",
+                )
+                curve.setDownsampling(auto=True, method="peak")
+                curve.setClipToView(True)
+                curve.setZValue(1)
+                self._individual_curves.append(curve)
+                if show_each_legend:
+                    self.mean_plot.legend.addItem(curve, f"Inf {num}")
+                elif idx == 0:
+                    self.mean_plot.legend.addItem(curve, f"Individual ({n})")
+
+        if n > 0:
+            if sm_avg is not None and mode == "both":
+                self.raw_mean_curve.setPen(pg.mkPen((20, 126, 136, 95), width=1.1))
+                self.raw_mean_curve.setData(res.time_s, raw_avg.mean, connect="finite")
+                self.mean_curve.setPen(pg.mkPen("#0d5259", width=2.3))
+                self.mean_curve.setData(res.time_s, sm_avg.mean, connect="finite")
+                self.lower.setData(res.time_s, sm_avg.mean - sm_avg.sem, connect="finite")
+                self.upper.setData(res.time_s, sm_avg.mean + sm_avg.sem, connect="finite")
+                self.mean_plot.legend.addItem(self.raw_mean_curve, "Mean (raw)")
+                self.mean_plot.legend.addItem(self.mean_curve, f"Mean ± SEM ({res.params.smooth_s:g} s)")
+            else:
+                self.raw_mean_curve.setData([], [])
+                mean_color = "#0d5259" if use_smoothed else "#147e88"
+                self.mean_curve.setPen(pg.mkPen(mean_color, width=2.2))
+                self.mean_curve.setData(res.time_s, active_avg.mean, connect="finite")
+                self.lower.setData(res.time_s, active_avg.mean - active_avg.sem, connect="finite")
+                self.upper.setData(res.time_s, active_avg.mean + active_avg.sem, connect="finite")
+                suffix = f" ({res.params.smooth_s:g} s)" if use_smoothed else ""
+                self.mean_plot.legend.addItem(self.mean_curve, f"Mean ± SEM{suffix}")
+        else:
+            for curve in (self.raw_mean_curve, self.mean_curve, self.lower, self.upper):
+                curve.setData([], [])
+
+        if fit_y:
+            self._fit_mean_y()
+
+    def _fit_mean_y(self) -> None:
+        res = self.result
+        if res is None:
+            return
+        raw_avg = res.display
+        sm_avg = res.smoothed_display
+        mode = self.trace_mode.currentData() or "smoothed"
+        use_smoothed = sm_avg is not None and mode in ("smoothed", "both")
+        active_avg = sm_avg if use_smoothed else raw_avg
+        if not len(active_avg.numbers):
+            self.mean_plot.setYRange(-1.0, 1.0, padding=0)
+            return
+        arrays: list[np.ndarray] = [active_avg.mean]
+        if len(active_avg.numbers) > 1:
+            arrays.extend((active_avg.mean - active_avg.sem, active_avg.mean + active_avg.sem))
+        if sm_avg is not None and mode == "both":
+            arrays.append(raw_avg.mean)
+        if self.show_individual.isChecked():
+            arrays.extend(active_avg.trials)
+        finite = [arr[np.isfinite(arr)] for arr in arrays]
+        finite = [a for a in finite if len(a)]
+        if not finite:
+            self.mean_plot.setYRange(-1.0, 1.0, padding=0)
+            return
+        low = min(float(np.min(a)) for a in finite)
+        high = max(float(np.max(a)) for a in finite)
+        pad = max((high - low) * 0.12, abs(high) * 0.001, 1e-6)
+        self.mean_plot.setYRange(low - pad, high + pad, padding=0)
+
+    def _inspect(self, *_, fit_y: bool = True) -> None:
+        row = self.events.currentData()
+        _clear_plot_items(self._neighbor_items)
+        if self.result is None or row is None:
+            self._inspected_onset_s = None
+            self.envelope.setData([], [])
+            self.f0.setData([], [])
+            self.fit_baseline_region.hide()
+            self.fit_pulse_region.hide()
+            for cursor in self.cursors:
+                cursor.hide()
+            self.fit_plot.setTitle("Inspected infusion baseline")
+            return
+        res = self.result
+        onset = float(row["onset_s"])
+        self._inspected_onset_s = onset
+        times, env, f0 = res.inspection(row)
+        self.envelope.setData(times, env, connect="finite")
+        self.f0.setData(times, f0, connect="finite")
+        self.fit_plot.legend.clear()
+        env_label = "Detrended FP" if res.sweep_bleach_detrend else "Envelope"
+        f0_label = "Pre-infusion F₀ (mean)" if res.sweep_bleach_detrend else "Fitted F₀"
+        self.fit_plot.legend.addItem(self.envelope, env_label)
+        self.fit_plot.legend.addItem(self.f0, f0_label)
+        self.fit_baseline_region.setRegion((-res.params.pre_s, 0.0))
+        self.fit_baseline_region.show()
+        pulse_dur = float(row.get("pulse_duration_s", 0.0))
+        if pulse_dur > 0.0:
+            self.fit_pulse_region.setRegion((0.0, pulse_dur))
+            self.fit_pulse_region.show()
+        else:
+            self.fit_pulse_region.hide()
+        for other in res.events:
+            if other["event"] == row["event"]:
+                continue
+            rel_other = float(other["onset_s"]) - onset
+            if -res.params.pre_s <= rel_other <= res.params.post_s:
+                marker = pg.InfiniteLine(
+                    pos=rel_other,
+                    angle=90,
+                    pen=pg.mkPen("#9c6b30", width=1.0, style=QtCore.Qt.PenStyle.DotLine),
+                )
+                marker.setZValue(-8)
+                self.fit_plot.addItem(marker, ignoreBounds=True)
+                self._neighbor_items.append((self.fit_plot, marker))
+
+        self.fit_plot.setLabel("left", "Detrended FP" if res.sweep_bleach_detrend else "FP", units=res.fp_units)
+        status = (row.get("z_status", row["fp_status"]) if res.z is not None else row["fp_status"]).replace("_", " ")
+        self.fit_plot.setTitle(f"Infusion {row['event']} @ {onset:.2f} s ({status})")
+        self.set_time(self.current_time)
+        if fit_y:
+            self._fit_fit_y(env, f0)
+
+    def _fit_fit_y(self, env: np.ndarray, f0: np.ndarray) -> None:
+        arrays = [arr[np.isfinite(arr)] for arr in (env, f0)]
+        arrays = [a for a in arrays if len(a)]
+        if not arrays:
+            self.fit_plot.setYRange(-1.0, 1.0, padding=0)
+            return
+        low = min(float(np.min(a)) for a in arrays)
+        high = max(float(np.max(a)) for a in arrays)
+        pad = max((high - low) * 0.12, abs(high) * 0.001, 1e-6)
+        self.fit_plot.setYRange(low - pad, high + pad, padding=0)
+
+    def fit(self) -> None:
+        if self.result is None:
+            return
+        self.mean_plot.setXRange(-self.result.params.pre_s, self.result.params.post_s, padding=0.01)
+        self._fit_mean_y()
+        row = self.events.currentData()
+        if row is not None:
+            _, env, f0 = self.result.inspection(row)
+            self._fit_fit_y(env, f0)
+
+    def set_time(self, seconds: float) -> None:
+        self.current_time = seconds
+        if self._inspected_onset_s is None or self.result is None:
+            for cursor in self.cursors:
+                cursor.hide()
+            return
+        rel = seconds - self._inspected_onset_s
+        for cursor in self.cursors:
+            cursor.setValue(rel)
+            cursor.show()
+
+    def _seek_inspected_onset(self) -> None:
+        if self._inspected_onset_s is not None:
+            self.seek_requested.emit(self._inspected_onset_s)
+
+    def _clicked(self, event) -> None:
+        if self.result is None or self._inspected_onset_s is None or event.button() != QtCore.Qt.MouseButton.LeftButton:
+            return
+        for plot in (self.mean_plot, self.fit_plot):
+            if plot.vb.sceneBoundingRect().contains(event.scenePos()):
+                x = plot.vb.mapSceneToView(event.scenePos()).x()
+                self.seek_requested.emit(self._inspected_onset_s + x)
                 return
 
 

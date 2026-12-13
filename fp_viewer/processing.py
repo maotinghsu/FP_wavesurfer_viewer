@@ -68,6 +68,9 @@ class Parameters:
     ttl_dark_avg_ms: float = 3.0
     ttl_subtract_dark: bool = True
     bleach_detrend: bool = True
+    dark_baseline_enabled: bool = False
+    dark_baseline_path: str = ""
+    dark_baseline_sweep: str = ""
 
     def validate(self, fs: float) -> None:
         if not np.isfinite(fs) or fs <= 0:
@@ -77,8 +80,13 @@ class Parameters:
         if self.processing_mode not in _VALID_PROCESSING_MODES:
             raise ValueError(f"Unknown FP processing mode: {self.processing_mode}")
         if (type(self.red_enabled) is not bool or type(self.green_enabled) is not bool
-                or type(self.ttl_subtract_dark) is not bool or type(self.bleach_detrend) is not bool):
+                or type(self.ttl_subtract_dark) is not bool or type(self.bleach_detrend) is not bool
+                or type(self.dark_baseline_enabled) is not bool):
             raise ValueError("Enable, dark-subtraction, and bleach-detrend flags must be boolean.")
+        if not isinstance(self.dark_baseline_path, str) or not isinstance(self.dark_baseline_sweep, str):
+            raise ValueError("Dark-environment baseline path and sweep must be strings.")
+        if self.dark_baseline_enabled and not self.dark_baseline_path.strip():
+            raise ValueError("Select a dark-environment baseline H5 file before enabling dark baseline subtraction.")
         if not self.red_enabled and not self.green_enabled:
             raise ValueError("Enable at least one FP channel (Red or Green).")
         if any(type(c) is not int or c < 1 for c in (
@@ -206,6 +214,49 @@ class TTLDiagnostics:
         }
 
 
+@dataclass(frozen=True)
+class DarkBaselineInfo:
+    """Scalar dark-environment baseline extracted from a reference dark H5 sweep."""
+    source_h5: str
+    sweep_name: str
+    fp_color: str
+    fp_channel: int
+    units: str
+    processing_mode: str
+    duration_s: float
+    sample_count: int
+    mean: float
+    sd: float
+    median: float
+    edge_excluded: bool
+    file_size: int | None = None
+    file_mtime_ns: int | None = None
+    warnings: tuple[str, ...] = ()
+
+    def metadata(self) -> dict:
+        return {
+            "source_h5": self.source_h5,
+            "sweep": self.sweep_name,
+            "fp_color": self.fp_color,
+            "fp_channel": int(self.fp_channel),
+            "units": self.units,
+            "processing_mode": self.processing_mode,
+            "duration_s": _json_float(self.duration_s),
+            "sample_count": int(self.sample_count),
+            "mean": _json_float(self.mean),
+            "sd": _json_float(self.sd),
+            "median": _json_float(self.median),
+            "edge_excluded": bool(self.edge_excluded),
+            "file_size_bytes": self.file_size,
+            "file_mtime_ns": self.file_mtime_ns,
+            "warnings": list(self.warnings),
+        }
+
+    def short_summary(self) -> str:
+        unit_suffix = f" {self.units}" if self.units else ""
+        return f"−{self.mean:.4g} ± {self.sd:.3g}{unit_suffix}"
+
+
 @dataclass
 class Processed:
     time_s: np.ndarray
@@ -219,6 +270,54 @@ class Processed:
     on_windows_s: np.ndarray | None = None
     dark_windows_s: np.ndarray | None = None
     sweep_bleach: SweepBleachDetrend | None = None
+    dark_baseline: DarkBaselineInfo | None = None
+
+
+def apply_dark_baseline(processed: Processed, dark: DarkBaselineInfo) -> Processed:
+    """Return a copy of `processed` with the dark-environment baseline mean subtracted from `envelope`."""
+    if not np.isfinite(dark.mean):
+        raise ValueError("Dark-environment baseline mean must be finite.")
+    corrected = np.asarray(processed.envelope, dtype=float) - float(dark.mean)
+    warnings = list(dark.warnings)
+    finite = corrected[np.isfinite(corrected)]
+    if len(finite) and float(np.median(finite)) <= 0.0:
+        msg = (
+            f"Subtracting dark baseline ({dark.mean:.4g} {dark.units or ''}".rstrip()
+            + ") left a non-positive median FP envelope; verify that the selected dark baseline file matches this recording."
+        )
+        if msg not in warnings:
+            warnings.append(msg)
+    info = DarkBaselineInfo(
+        source_h5=dark.source_h5,
+        sweep_name=dark.sweep_name,
+        fp_color=dark.fp_color,
+        fp_channel=dark.fp_channel,
+        units=dark.units,
+        processing_mode=dark.processing_mode,
+        duration_s=dark.duration_s,
+        sample_count=dark.sample_count,
+        mean=dark.mean,
+        sd=dark.sd,
+        median=dark.median,
+        edge_excluded=dark.edge_excluded,
+        file_size=dark.file_size,
+        file_mtime_ns=dark.file_mtime_ns,
+        warnings=tuple(warnings),
+    )
+    return Processed(
+        time_s=processed.time_s,
+        envelope=corrected,
+        output_hz=processed.output_hz,
+        edge_margin_s=processed.edge_margin_s,
+        raw_on=processed.raw_on,
+        dark_mean=processed.dark_mean,
+        dark_sd=processed.dark_sd,
+        ttl_info=processed.ttl_info,
+        on_windows_s=processed.on_windows_s,
+        dark_windows_s=processed.dark_windows_s,
+        sweep_bleach=processed.sweep_bleach,
+        dark_baseline=info,
+    )
 
 
 def pulse_intervals(values: np.ndarray, fs: float, threshold: float = 2.5) -> np.ndarray:

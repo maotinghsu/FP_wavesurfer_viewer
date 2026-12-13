@@ -388,7 +388,7 @@ def test_gonogo_gui_single_and_multi_workflows(app, tmp_path):
     window = MainWindow(h5_1, settings_path=tmp_path / "settings.json", auto_discover=False)
     try:
         window.show()
-        assert window.plot_tabs.count() == 7
+        assert window.plot_tabs.count() == 8
         assert window.plot_tabs.tabText(6) == "Go/NoGo"
 
         # Single-session preview mode

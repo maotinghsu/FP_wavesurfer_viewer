@@ -8,7 +8,7 @@ import numpy as np
 from PySide6 import QtCore, QtWidgets as W
 import pyqtgraph as pg
 
-from .analysis_views import number
+from .analysis_views import DarkBaselineSelector, number
 from .data import Recording
 from .epochs import BASELINE_MODES
 from .gonogo import GONOGO_CATEGORIES, GONOGO_LAYOUT_MODES
@@ -200,11 +200,13 @@ class GoNoGoMultiPanel(W.QWidget):
         self,
         processing: Parameters,
         params: MultiGoNoGoParameters | None = None,
+        default_dir: Path | str | None = None,
         parent=None,
     ):
         super().__init__(parent)
         self._params_init = params or MultiGoNoGoParameters()
         self._proc_init = processing
+        self._default_dir = Path(default_dir) if default_dir else None
         self._recordings: dict[Path, Recording] = {}
         self._entries: dict[str, GoNoGoEntry] = {}
         self._next_id = 1
@@ -392,6 +394,13 @@ class GoNoGoMultiPanel(W.QWidget):
         self._ttl_proc_rows.append((None, self.read_h5_timing_button))
         proc_form.addRow("Pulse thresh", self.pulse_threshold_v)
         proc_form.addRow(self.bleach_detrend)
+        self.dark_baseline_selector = DarkBaselineSelector(
+            enabled=proc.dark_baseline_enabled,
+            path=proc.dark_baseline_path,
+            sweep=proc.dark_baseline_sweep,
+            default_dir=self._default_dir,
+        )
+        proc_form.addRow(self.dark_baseline_selector)
         left_layout.addWidget(proc_group)
 
         # 3 · Go/NoGo Alignment & Analysis
@@ -465,6 +474,7 @@ class GoNoGoMultiPanel(W.QWidget):
             spinbox.valueChanged.connect(lambda *_: self._fit_param_changed())
         for check in (self.ttl_subtract_dark, self.ttl_dual_led, self.bleach_detrend):
             check.toggled.connect(lambda *_: self._fit_param_changed())
+        self.dark_baseline_selector.changed.connect(self._fit_param_changed)
 
     @staticmethod
     def _pair_widget(left: W.QWidget, right: W.QWidget) -> W.QWidget:
@@ -763,6 +773,9 @@ class GoNoGoMultiPanel(W.QWidget):
             ttl_dark_avg_ms=self.ttl_dark_avg_ms.value(),
             ttl_subtract_dark=self.ttl_subtract_dark.isChecked(),
             bleach_detrend=self.bleach_detrend.isChecked(),
+            dark_baseline_enabled=self.dark_baseline_selector.is_enabled(),
+            dark_baseline_path=self.dark_baseline_selector.file_path(),
+            dark_baseline_sweep=self.dark_baseline_selector.sweep_name(),
         )
 
     def recordings_map(self) -> dict[Path, Recording]:
@@ -955,6 +968,11 @@ class GoNoGoMultiPanel(W.QWidget):
             self.ttl_subtract_dark.setChecked(processing.ttl_subtract_dark)
             self.ttl_dual_led.setChecked(processing.red_enabled and processing.green_enabled)
             self.bleach_detrend.setChecked(processing.bleach_detrend)
+            self.dark_baseline_selector.set_values(
+                processing.dark_baseline_enabled,
+                processing.dark_baseline_path,
+                processing.dark_baseline_sweep,
+            )
 
             self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
             self.baseline_mode.setCurrentIndex(max(0, self.baseline_mode.findData(params.baseline_mode)))
@@ -999,6 +1017,7 @@ class GoNoGoMultiPanel(W.QWidget):
     def clear_results(self, message: str = "") -> None:
         self.result = None
         self.export_button.setEnabled(False)
+        self.dark_baseline_selector.set_result_info(None)
         for combo in (self.within_trace_mode, self.across_trace_mode):
             combo.setEnabled(False)
         self.within_summary.setText(message)
@@ -1018,6 +1037,7 @@ class GoNoGoMultiPanel(W.QWidget):
     def display(self, result: MultiGoNoGoResult) -> None:
         self.result = result
         self.export_button.setEnabled(True)
+        self.dark_baseline_selector.set_result_info(result.dark_baseline)
 
         by_id = {er.entry.entry_id: er for er in result.entries}
         self._updating_table = True
@@ -1164,7 +1184,8 @@ class GoNoGoMultiPanel(W.QWidget):
             self.within_graphics.setMinimumHeight(max(240, 155 * len(active_cats) + 24))
 
         phase_label = "All phases" if phase_key == ALL_PHASES_KEY else phase_key
-        self.within_summary.setText(f"Mouse {mouse} · {phase_label} · {metric} · " + " | ".join(counts_parts))
+        dark_txt = f" · Dark env {result.dark_baseline.short_summary()}" if result.dark_baseline is not None else ""
+        self.within_summary.setText(f"Mouse {mouse} · {phase_label} · {metric}{dark_txt} · " + " | ".join(counts_parts))
         self._sync_graphics_geometry(self.within_graphics)
         QtCore.QTimer.singleShot(0, self, lambda: self._sync_graphics_geometry(self.within_graphics))
 
@@ -1279,8 +1300,9 @@ class GoNoGoMultiPanel(W.QWidget):
             self.across_graphics.setMinimumHeight(max(240, 155 * len(active_cats) + 24))
 
         phase_label = "All phases" if phase_key == ALL_PHASES_KEY else phase_key
+        dark_txt = f" · Dark env {result.dark_baseline.short_summary()}" if result.dark_baseline is not None else ""
         self.across_summary.setText(
-            f"Cohort ({len(result.mice)} mouse/mice) · {phase_label} · {metric} ± SEM · "
+            f"Cohort ({len(result.mice)} mouse/mice) · {phase_label} · {metric} ± SEM{dark_txt} · "
             f"Trials: tone · Reward: Harp TTL + piezo ≥ {result.params.lick_threshold_v:g} V · Random: 1st lick post-manual · "
             + " | ".join(counts_parts)
         )

@@ -306,6 +306,23 @@ def test_infusion_bleach_tab_gui_export_and_seek(app, example, tmp_path, monkeyp
         assert panel.result.fit_end_s == pytest.approx(3.5)
         assert load_infusion_bleach_settings(settings_path) == panel.parameters()
 
+        # Before 1st infusion (rel) switches to Pre start / Pre end spinboxes and resolves relative to 1st infusion (4.0 s).
+        panel.baseline_window.setCurrentIndex(panel.baseline_window.findData("before_infusion"))
+        assert panel._baseline_start_stack.currentIndex() == 1
+        assert panel._baseline_end_stack.currentIndex() == 1
+        panel.baseline_rel_start.setValue(-3.0)
+        panel.baseline_rel_end.setValue(-0.5)
+        panel.apply_button.click()
+        wait_for(lambda: window.job is None)
+        assert panel.result.fit_start_s == pytest.approx(1.0)
+        assert panel.result.fit_end_s == pytest.approx(3.5)
+        assert load_infusion_bleach_settings(settings_path) == panel.parameters()
+
+        # Restore manual [0.5, 3.5) for export assertion below.
+        panel.baseline_window.setCurrentIndex(panel.baseline_window.findData("manual"))
+        panel.apply_button.click()
+        wait_for(lambda: window.job is None)
+
         # Export writes infusion_bleach_trace.csv, infusion_bleach_summary.png, and JSON metadata.
         window.export()
         wait_for(lambda: window.job is None)
@@ -621,7 +638,7 @@ def test_infusion_comparison_bleach_export_and_isolated_multi_mode(app, example,
     try:
         window.show()
         assert not hasattr(window, "infusion_panel")
-        assert window.plot_tabs.count() == 7
+        assert window.plot_tabs.count() == 8
         assert window.plot_tabs.tabText(5) == "Infusion bleaching"
         assert window.mode_stack.indexOf(window.infusion_multi_panel) == 1
         assert [(p.stat().st_size, p.stat().st_mtime_ns) for p in (drug_h5, sham_h5)] == before_stamps

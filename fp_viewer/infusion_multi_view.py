@@ -9,12 +9,13 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets as W
 import pyqtgraph as pg
 
-from .analysis_views import _add_syringe_markers, _clear_plot_items, number
+from .analysis_views import DarkBaselineSelector, _add_syringe_markers, _clear_plot_items, number
 from .data import Recording
 from .infusion_bleach import (
     BASELINE_WINDOW_MODES,
     BLEACH_MODELS,
     BLEACH_SIGNALS,
+    CONTROL_ALIGN_MODES,
     CONTROL_SCALING_MODES,
     ControlFitDiagnostic,
     compute_control_fit_diagnostic,
@@ -212,11 +213,13 @@ class InfusionMultiPanel(W.QWidget):
         self,
         processing: Parameters,
         params: MultiInfusionParameters | None = None,
+        default_dir: Path | str | None = None,
         parent=None,
     ):
         super().__init__(parent)
         self._params_init = params or MultiInfusionParameters()
         self._proc_init = processing
+        self._default_dir = Path(default_dir) if default_dir else None
         self._recordings: dict[Path, Recording] = {}
         self._entries: dict[str, InfusionEntry] = {}
         self._next_id = 1
@@ -409,6 +412,13 @@ class InfusionMultiPanel(W.QWidget):
         self._ttl_proc_rows.append((None, ttl_flags))
 
         proc_form.addRow("Syringe thresh", self.pulse_threshold_v)
+        self.dark_baseline_selector = DarkBaselineSelector(
+            enabled=proc.dark_baseline_enabled,
+            path=proc.dark_baseline_path,
+            sweep=proc.dark_baseline_sweep,
+            default_dir=self._default_dir,
+        )
+        proc_form.addRow(self.dark_baseline_selector)
         left_layout.addWidget(proc_group)
 
         # 3 · Alignment & Normalization
@@ -442,13 +452,46 @@ class InfusionMultiPanel(W.QWidget):
             self.control_scaling.setItemData(self.control_scaling.count() - 1, desc, QtCore.Qt.ItemDataRole.ToolTipRole)
         self.control_scaling.setCurrentIndex(max(0, self.control_scaling.findData(p.control_scaling)))
 
+        self.control_align = W.QComboBox()
+        self.control_align.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.control_align.setMinimumContentsLength(12)
+        for key, label, desc in CONTROL_ALIGN_MODES:
+            self.control_align.addItem(label, key)
+            self.control_align.setItemData(self.control_align.count() - 1, desc, QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.control_align.setCurrentIndex(max(0, self.control_align.findData(p.control_align)))
+        self.control_align.setToolTip(
+            "How the Reference / Control bleaching curve B(t) is aligned in time to each treatment sweep:\n"
+            "• WaveSurfer onset (t = 0): match bleaching from recording/LED start t = 0 "
+            "(recommended when infusion delays differ; e.g. Baseline = Manual sweep time 0–600 s).\n"
+            "• 1st infusion onset: match bleaching relative to each sweep's 1st syringe infusion."
+        )
+
         self.baseline_window = W.QComboBox()
+        self.baseline_window.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.baseline_window.setMinimumContentsLength(12)
         for key, label in BASELINE_WINDOW_MODES:
             self.baseline_window.addItem(label, key)
         self.baseline_window.setCurrentIndex(max(0, self.baseline_window.findData(p.baseline_window)))
+        self.baseline_window.setToolTip(
+            "Select the baseline period used for fitting (including Step 3 Saline linear scaling) and Z-score normalization:\n"
+            "• Auto pre-infusion (0 → 1st inf): sweep Start (default 0 s) up to 1st infusion onset.\n"
+            "• Before 1st infusion (rel): period relative to 1st infusion onset (e.g. −600 s to 0 s or −600 s to −30 s).\n"
+            "• Manual sweep time: absolute WaveSurfer data onset time Start to End "
+            "(e.g. 0 to 600 s = 0–10 min for both Saline and treatments)."
+        )
 
         self.baseline_start = number(p.baseline_start_s, 0.0, 86400.0, " s", 2)
+        self.baseline_start.setToolTip("Baseline start in WaveSurfer sweep seconds.")
         self.baseline_end = number(p.baseline_end_s, 0.01, 86400.0, " s", 2)
+        self.baseline_end.setToolTip("Manual baseline end in WaveSurfer sweep seconds.")
+        self.baseline_rel_start = number(p.baseline_rel_start_s, -86400.0, -0.01, " s", 2)
+        self.baseline_rel_start.setToolTip(
+            "Baseline start relative to 1st infusion onset (negative seconds, e.g. −600 s = 10 min before 1st infusion)."
+        )
+        self.baseline_rel_end = number(p.baseline_rel_end_s, -86400.0, 0.0, " s", 2)
+        self.baseline_rel_end.setToolTip(
+            "Baseline end relative to 1st infusion onset (0 s = at 1st infusion onset; e.g. −30 s stops 30 s before infusion)."
+        )
 
         self.grid_mode = W.QComboBox()
         for key, label in GRID_MODES:
@@ -479,8 +522,15 @@ class InfusionMultiPanel(W.QWidget):
         bl_form.addRow(self.detrend_with_control)
         self._control_scaling_label = W.QLabel("Control scale")
         bl_form.addRow(self._control_scaling_label, self.control_scaling)
+        self._control_align_label = W.QLabel("Control align")
+        bl_form.addRow(self._control_align_label, self.control_align)
         bl_form.addRow("Baseline", self.baseline_window)
-        bl_form.addRow("Start / End", self._pair_widget(self.baseline_start, self.baseline_end))
+        self._sweep_base_label = W.QLabel("Start / End")
+        self._sweep_base_widget = self._pair_widget(self.baseline_start, self.baseline_end)
+        bl_form.addRow(self._sweep_base_label, self._sweep_base_widget)
+        self._rel_base_label = W.QLabel("Pre-inf (s)")
+        self._rel_base_widget = self._pair_widget(self.baseline_rel_start, self.baseline_rel_end)
+        bl_form.addRow(self._rel_base_label, self._rel_base_widget)
         bl_form.addRow("Aligned grid", self.grid_mode)
         self._custom_grid_widget = self._pair_widget(self.window_pre, self.window_post)
         self._custom_grid_label = W.QLabel("Pre / Post (s)")
@@ -528,7 +578,7 @@ class InfusionMultiPanel(W.QWidget):
         # Connect parameter invalidation signals
         for combo in (
             self.processing_mode, self.fp_color, self.analysis_mode, self.model, self.signal,
-            self.control_scaling, self.baseline_window, self.grid_mode, self.epoch_mode,
+            self.control_scaling, self.control_align, self.baseline_window, self.grid_mode, self.epoch_mode,
         ):
             combo.currentIndexChanged.connect(lambda *_: self._fit_param_changed())
         for spinbox in (
@@ -538,12 +588,14 @@ class InfusionMultiPanel(W.QWidget):
             self.ttl_period_ms, self.ttl_pulse_ms, self.red_ttl_delay_ms, self.green_ttl_delay_ms,
             self.ttl_skip_ms, self.ttl_avg_ms, self.ttl_dark_skip_ms, self.ttl_dark_avg_ms,
             self.ttl_threshold_v, self.pulse_threshold_v, self.baseline_start, self.baseline_end,
+            self.baseline_rel_start, self.baseline_rel_end,
             self.window_pre, self.window_post, self.epoch_pre, self.epoch_post, self.smooth,
         ):
             spinbox.valueChanged.connect(lambda *_: self._fit_param_changed())
         self.detrend_with_control.toggled.connect(lambda *_: self._fit_param_changed())
         for check in (self.ttl_subtract_dark, self.ttl_dual_led):
             check.toggled.connect(lambda *_: self._fit_param_changed())
+        self.dark_baseline_selector.changed.connect(self._fit_param_changed)
 
     @staticmethod
     def _pair_widget(left: W.QWidget, right: W.QWidget) -> W.QWidget:
@@ -926,6 +978,9 @@ class InfusionMultiPanel(W.QWidget):
             ttl_dark_skip_ms=self.ttl_dark_skip_ms.value(),
             ttl_dark_avg_ms=self.ttl_dark_avg_ms.value(),
             ttl_subtract_dark=self.ttl_subtract_dark.isChecked(),
+            dark_baseline_enabled=self.dark_baseline_selector.is_enabled(),
+            dark_baseline_path=self.dark_baseline_selector.file_path(),
+            dark_baseline_sweep=self.dark_baseline_selector.sweep_name(),
         )
 
     def parameters(self) -> MultiInfusionParameters:
@@ -952,6 +1007,9 @@ class InfusionMultiPanel(W.QWidget):
             show_subtracted=self.across_subtract_check.isChecked(),
             show_individual_mice=self.show_mice_check.isChecked(),
             trace_display=self.across_trace_mode.currentData() or "smoothed",
+            baseline_rel_start_s=self.baseline_rel_start.value(),
+            baseline_rel_end_s=self.baseline_rel_end.value(),
+            control_align=self.control_align.currentData() or "sweep",
         )
 
     def apply_loaded_dataset(
@@ -986,15 +1044,23 @@ class InfusionMultiPanel(W.QWidget):
             self.ttl_subtract_dark.setChecked(processing.ttl_subtract_dark)
             self.ttl_dual_led.setChecked(processing.red_enabled and processing.green_enabled)
             self.pulse_threshold_v.setValue(processing.pulse_threshold_v)
+            self.dark_baseline_selector.set_values(
+                processing.dark_baseline_enabled,
+                processing.dark_baseline_path,
+                processing.dark_baseline_sweep,
+            )
 
             self.analysis_mode.setCurrentIndex(max(0, self.analysis_mode.findData(params.analysis_mode)))
             self.model.setCurrentIndex(max(0, self.model.findData(params.model)))
             self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
             self.detrend_with_control.setChecked(params.detrend_with_control)
             self.control_scaling.setCurrentIndex(max(0, self.control_scaling.findData(params.control_scaling)))
+            self.control_align.setCurrentIndex(max(0, self.control_align.findData(params.control_align)))
             self.baseline_window.setCurrentIndex(max(0, self.baseline_window.findData(params.baseline_window)))
             self.baseline_start.setValue(params.baseline_start_s)
             self.baseline_end.setValue(params.baseline_end_s)
+            self.baseline_rel_start.setValue(params.baseline_rel_start_s)
+            self.baseline_rel_end.setValue(params.baseline_rel_end_s)
             self.grid_mode.setCurrentIndex(max(0, self.grid_mode.findData(params.grid_mode)))
             self.window_pre.setValue(params.window_pre_s)
             self.window_post.setValue(params.window_post_s)
@@ -1206,23 +1272,34 @@ class InfusionMultiPanel(W.QWidget):
         if has_ref:
             self.detrend_with_control.setToolTip(
                 "Fit Double exp + offset across each mouse's entire Reference / Control sweep, "
-                "align to first infusion (t_rel), and scale (proportional or constrained affine) "
-                "to each treatment's pre-infusion baseline."
+                "match its bleaching curve at WaveSurfer onset (t = 0) or 1st infusion onset, "
+                "and scale (proportional or constrained affine) on each treatment's selected baseline window. "
+                "Normalized ΔF/F₀ and Z-score traces still align to t = 0 at 1st infusion."
             )
         else:
             self.detrend_with_control.setToolTip(
                 "Select a Reference / Control drug in section 1 (e.g., Saline) to enable control-bleaching detrending."
             )
         ctrl_active = is_bleach and has_ref and self.detrend_with_control.isChecked()
-        self._control_scaling_label.setVisible(is_bleach and self.detrend_with_control.isChecked())
-        self.control_scaling.setVisible(is_bleach and self.detrend_with_control.isChecked())
+        show_ctrl_opts = is_bleach and self.detrend_with_control.isChecked()
+        self._control_scaling_label.setVisible(show_ctrl_opts)
+        self.control_scaling.setVisible(show_ctrl_opts)
         self.control_scaling.setEnabled(ctrl_active)
+        self._control_align_label.setVisible(show_ctrl_opts)
+        self.control_align.setVisible(show_ctrl_opts)
+        self.control_align.setEnabled(ctrl_active)
         self.model.setEnabled(not ctrl_active)
         self.model.setToolTip(
             "Control-bleaching detrending always uses full-sweep Double exp + offset from the Reference / Control sweep."
             if ctrl_active else ""
         )
-        manual_base = self.baseline_window.currentData() == "manual"
+        base_mode = self.baseline_window.currentData()
+        rel_base = base_mode == "before_infusion"
+        manual_base = base_mode == "manual"
+        self._sweep_base_label.setVisible(is_bleach and not rel_base)
+        self._sweep_base_widget.setVisible(is_bleach and not rel_base)
+        self._rel_base_label.setVisible(is_bleach and rel_base)
+        self._rel_base_widget.setVisible(is_bleach and rel_base)
         self.baseline_end.setEnabled(manual_base)
         custom_grid = self.grid_mode.currentData() == "custom"
         self._custom_grid_label.setVisible(is_bleach and custom_grid)
@@ -1242,6 +1319,7 @@ class InfusionMultiPanel(W.QWidget):
     def clear_results(self, message: str = "Add H5 recordings and click Run comparison.") -> None:
         self.result = None
         self.export_button.setEnabled(False)
+        self.dark_baseline_selector.set_result_info(None)
         for combo in (self.within_trace_mode, self.across_trace_mode):
             combo.setEnabled(False)
         self._clear_within_plots(message)
@@ -1317,6 +1395,7 @@ class InfusionMultiPanel(W.QWidget):
     def display(self, result: MultiInfusionResult) -> None:
         self.result = result
         self.export_button.setEnabled(True)
+        self.dark_baseline_selector.set_result_info(result.dark_baseline)
 
         # Update table status column
         by_id = {er.entry.entry_id: er for er in result.entries}
@@ -1515,8 +1594,9 @@ class InfusionMultiPanel(W.QWidget):
             self.within_summary.setText(f"Mouse {mouse} has no paired '{p.reference_drug}' recording for subtraction.")
         else:
             ctrl_suffix = ", affine" if p.control_scaling == "affine" else ""
+            align_short = "t=0" if p.control_align == "sweep" else "1st inf"
             mode_txt = (
-                f"Control double-exp ({p.reference_drug}{ctrl_suffix})"
+                f"Control double-exp ({p.reference_drug}{ctrl_suffix}) [{align_short}]"
                 if (p.analysis_mode == "bleach" and p.detrend_with_control)
                 else ("Whole-sweep bleaching" if p.analysis_mode == "bleach" else "Multi-infusion epochs")
             )
@@ -1528,8 +1608,9 @@ class InfusionMultiPanel(W.QWidget):
                 )
             else:
                 trace_txt = "Full-rate"
+            dark_txt = f" · Dark env {res.dark_baseline.short_summary()}" if res.dark_baseline is not None else ""
             self.within_summary.setText(
-                f"Mouse {mouse} · {mode_txt} · {p.fp_color.capitalize()} FP · {trace_txt} · Curves: {', '.join(legend_notes)}"
+                f"Mouse {mouse} · {mode_txt} · {p.fp_color.capitalize()} FP{dark_txt} · {trace_txt} · Curves: {', '.join(legend_notes)}"
             )
 
     def _render_qc_plot(
@@ -1721,14 +1802,16 @@ class InfusionMultiPanel(W.QWidget):
         _safe_fit_y(self.across_main_plot, y_arrays)
 
         ctrl_suffix = ", affine" if p.control_scaling == "affine" else ""
+        align_short = "t=0" if p.control_align == "sweep" else "1st inf"
         ctrl_note = (
-            f"Control double-exp ({p.reference_drug}{ctrl_suffix}) | "
+            f"Control double-exp ({p.reference_drug}{ctrl_suffix}) [{align_short}] | "
             if (p.analysis_mode == "bleach" and p.detrend_with_control)
             else ""
         )
+        dark_note = f"Dark env {res.dark_baseline.short_summary()} | " if res.dark_baseline is not None else ""
         warn_text = (" | " + " ".join(res.warnings[:3])) if res.warnings else ""
         self.across_summary.setText(
-            ctrl_note + (" | ".join(summary_parts) if summary_parts else "No visible drug cohorts.") + warn_text
+            ctrl_note + dark_note + (" | ".join(summary_parts) if summary_parts else "No visible drug cohorts.") + warn_text
         )
         self.across_summary.setToolTip("\n".join(res.warnings))
 
@@ -1869,6 +1952,7 @@ class InfusionMultiPanel(W.QWidget):
                 treat_er.bleach,
                 ctrl_analyses,
                 control_label=ref_label,
+                control_align=res.params.control_align,
                 max_scatter_points=300,
             )
         except ValueError as exc:
@@ -1883,19 +1967,31 @@ class InfusionMultiPanel(W.QWidget):
 
         # Equation card text
         base_dur_min = (diag.fit_end_s - diag.fit_start_s) / 60.0
+        rel_lo = diag.fit_start_s - diag.first_infusion_s
+        rel_hi = diag.fit_end_s - diag.first_infusion_s
+        if abs(rel_lo) < 0.05:
+            rel_lo = 0.0
+        if abs(rel_hi) < 0.05:
+            rel_hi = 0.0
         prop_tag = " [Active]" if active_mode == "proportional" else ""
         aff_tag = " [Active]" if active_mode == "affine" else ""
+        align_tag = (
+            "aligned at WaveSurfer onset t=0"
+            if diag.control_align == "sweep"
+            else "aligned at 1st infusion"
+        )
         eq_lines = [
             f"{mouse} · {ref_label} (0–{ctrl_analyses[0].duration_s / 60.0:.1f} min):  {diag.control_equation}",
             f"Proportional{prop_tag}:  {diag.prop_equation}",
             f"Constrained affine{aff_tag}:  {diag.affine_equation}",
-            f"Fitted on {treat_er.entry.drug} pre-infusion [{diag.fit_start_s:.1f}–{diag.fit_end_s:.1f} s, {base_dur_min:.1f} min, "
+            f"Fitted on {treat_er.entry.drug} baseline [sweep {diag.fit_start_s:.1f}–{diag.fit_end_s:.1f} s "
+            f"({base_dur_min:.1f} min) · {rel_lo:.1f} to {rel_hi:.1f} s rel · {align_tag} · "
             f"{diag.n_base_samples:,} samples]  |  ΔF/F₀(t) = 100 · (F(t) − F₀(t)) / F₀(t) (%)",
         ]
         self.ctrl_equation_label.setText("\n".join(eq_lines))
         self.ctrl_equation_label.setToolTip("\n".join(eq_lines))
 
-        # Step 3 scatter plot: time-graded brushes from early (light slate) -> late near infusion (deep navy)
+        # Step 3 scatter plot: time-graded brushes from early (light slate) -> late (deep navy)
         n_pts = len(diag.scatter_x)
         brushes = []
         for idx in range(n_pts):
@@ -1907,7 +2003,7 @@ class InfusionMultiPanel(W.QWidget):
         self.ctrl_scatter_item.setData(x=diag.scatter_x, y=diag.scatter_y, brush=brushes)
         self.ctrl_scatter_plot.legend.addItem(
             self.ctrl_scatter_item,
-            f"{treat_er.entry.drug} pre ({n_pts} bins, early→inf)",
+            f"{treat_er.entry.drug} base ({n_pts} bins, early→late)",
         )
 
         prop_pen = pg.mkPen(

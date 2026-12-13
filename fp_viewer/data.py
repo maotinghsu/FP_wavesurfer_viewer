@@ -432,6 +432,29 @@ def read_infusion_ttl_channels(recording, sweep, fp_position, ttl_position, syri
     return fp, ttl, other_ttl, intervals, warnings
 
 
+def read_dark_baseline_channels(
+    recording: Recording,
+    sweep: Sweep,
+    fp_position: int,
+    ttl_position: int | None = None,
+    other_ttl_position: int | None = None,
+    cancel=None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Read only the FP channel (and optional external TTL channels) from a dark-environment H5 sweep."""
+    with h5py.File(recording.path, "r") as f:
+        checkpoint(cancel)
+        fp = _channel(f, recording, sweep, fp_position)
+        ttl = None
+        if ttl_position is not None and not uses_ao_schedule(fp_position, ttl_position):
+            checkpoint(cancel)
+            ttl = _channel(f, recording, sweep, ttl_position)
+        other_ttl = None
+        if other_ttl_position is not None and other_ttl_position > 0:
+            checkpoint(cancel)
+            other_ttl = _channel(f, recording, sweep, other_ttl_position)
+    return fp, ttl, other_ttl
+
+
 def piezo_samples(raw, session, alignment):
     """Native piezo samples on the selected sweep timeline."""
     if raw.piezo_voltage is not None:

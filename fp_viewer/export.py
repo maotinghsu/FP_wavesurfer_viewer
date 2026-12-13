@@ -15,7 +15,14 @@ from . import __version__
 from .data import RawRecording, SessionData, piezo_samples
 from .epochs import BASELINE_METHOD, BASELINE_MODES, DFF_FORMULA, FIT_FIELDS, Z_FIELDS
 from .gonogo import GONOGO_CATEGORIES, GoNoGoAnalysis
-from .infusions import CONDITIONS, InfusionComparison, evaluate_infusion_f0
+from .infusions import (
+    CONDITIONS,
+    INFUSION_BASELINE_MODES,
+    SWEEP_MULTI_INFUSION_PALETTE,
+    InfusionComparison,
+    SweepMultiInfusionAnalysis,
+    evaluate_infusion_f0,
+)
 from .infusion_bleach import BLEACH_MODEL_LABELS, InfusionBleachAnalysis, InfusionBleachComparison
 from .licks import LICK_GROUPS, LickAnalysis
 from .processing import Processed, Parameters, checkpoint
@@ -46,7 +53,8 @@ def export_result(destination: Path, raw: RawRecording, session: SessionData,
                   infusion: InfusionComparison | None = None, tone: ToneAnalysis | None = None,
                   infusion_bleach: InfusionBleachAnalysis | None = None,
                   infusion_bleach_comparison: InfusionBleachComparison | None = None,
-                  gonogo: GoNoGoAnalysis | None = None) -> Path:
+                  gonogo: GoNoGoAnalysis | None = None,
+                  multi_infusion: SweepMultiInfusionAnalysis | None = None) -> Path:
     checkpoint(cancel)
     primary = result if result is not None else green
     if primary is None:
@@ -85,6 +93,9 @@ def export_result(destination: Path, raw: RawRecording, session: SessionData,
     if gonogo is not None:
         progress("Exporting Go/NoGo behavioral FP analysis…")
         export_gonogo(folder, gonogo, cancel)
+    if multi_infusion is not None:
+        progress("Exporting multiple infusion analysis…")
+        export_sweep_multi_infusions(folder, multi_infusion, cancel)
     checkpoint(cancel)
 
     def _channel_meta(color: str, proc: Processed | None, csv_file: str) -> dict | None:
@@ -106,6 +117,7 @@ def export_result(destination: Path, raw: RawRecording, session: SessionData,
         else:
             item["carrier_hz"] = params.green_carrier_hz if color == "green" else params.carrier_hz
         item["sweep_bleach"] = proc.sweep_bleach.metadata() if proc.sweep_bleach is not None else None
+        item["dark_baseline"] = proc.dark_baseline.metadata() if proc.dark_baseline is not None else None
         return item
 
     metadata = {
@@ -139,6 +151,7 @@ def export_result(destination: Path, raw: RawRecording, session: SessionData,
         "infusion_bleach_comparison": (infusion_bleach_comparison.metadata()
                                        if infusion_bleach_comparison is not None else None),
         "gonogo_analysis": gonogo.metadata() if gonogo is not None else None,
+        "multi_infusion_analysis": multi_infusion.metadata() if multi_infusion is not None else None,
     }
     (folder / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False), encoding="utf-8")
     marker.unlink()
@@ -434,6 +447,124 @@ def export_infusions(folder: Path, result: InfusionComparison, cancel=None):
     else:
         axis.text(.5, .5, "No eligible infusion epochs", ha="center", transform=axis.transAxes)
     figure.savefig(folder / "infusion_summary.png", dpi=150)
+    figure.clear()
+
+
+def export_sweep_multi_infusions(folder: Path, result: SweepMultiInfusionAnalysis, cancel=None):
+    checkpoint(cancel)
+    extra = (
+        ("fit_t0_rel_s", "A1", "tau1_s", "A2", "tau2_s", "C")
+        if result.effective_baseline_mode == "exp2_offset"
+        else ()
+    )
+    with (folder / "multi_infusion_events.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=[
+                "event", "onset_s", "pulse_end_s", "pulse_duration_s",
+                "overlaps_prev_recording", "overlaps_next_baseline", "contains_next_onset",
+                "fp_status", *FIT_FIELDS, *extra, *Z_FIELDS,
+                "post_mean_dff", "post_peak_dff", "post_mean_z", "post_peak_z",
+            ],
+            extrasaction="ignore",
+        )
+        writer.writeheader()
+        for row in result.events:
+            writer.writerow({**(row.get("fit_params") or {}), **row})
+
+    export_event_metric(folder, "multi_infusion", result.time_s, result.dff, "dff_percent", "infusion", cancel)
+    if result.z is not None:
+        export_event_metric(folder, "multi_infusion", result.time_s, result.z, "z", "infusion", cancel)
+    if result.smoothed_dff is not None:
+        checkpoint(cancel)
+        np.savetxt(
+            folder / "multi_infusion_average_smoothed.csv",
+            np.column_stack((
+                result.time_s,
+                result.smoothed_dff.mean,
+                result.smoothed_dff.sem,
+                np.full(len(result.time_s), len(result.smoothed_dff.numbers)),
+            )),
+            delimiter=",",
+            header="relative_time_s,mean_smoothed_dff_percent,sem_smoothed_dff_percent,n_infusions",
+            comments="",
+            fmt="%.10g",
+        )
+    if result.smoothed_z is not None:
+        checkpoint(cancel)
+        np.savetxt(
+            folder / "multi_infusion_average_smoothed_z.csv",
+            np.column_stack((
+                result.time_s,
+                result.smoothed_z.mean,
+                result.smoothed_z.sem,
+                np.full(len(result.time_s), len(result.smoothed_z.numbers)),
+            )),
+            delimiter=",",
+            header="relative_time_s,mean_smoothed_z,sem_smoothed_z,n_infusions",
+            comments="",
+            fmt="%.10g",
+        )
+
+    checkpoint(cancel)
+    use_z = result.z is not None
+    metric_label = "FP z-score" if use_z else "ΔF/F₀ (%)"
+    raw_avg = result.display
+    sm_avg = result.smoothed_display
+    mode = result.params.trace_display
+    use_smoothed = sm_avg is not None and mode in ("smoothed", "both")
+    active_avg = sm_avg if use_smoothed else raw_avg
+    n = len(active_avg.numbers)
+    detected = sum(1 for row in result.events if row["onset_s"] > 0.0)
+
+    figure = Figure(figsize=(11, 7.2), layout="constrained")
+    FigureCanvasAgg(figure)
+    ax_mean, ax_indiv = figure.subplots(2, 1, sharex=True)
+
+    for axis in (ax_mean, ax_indiv):
+        axis.axvspan(-result.params.pre_s, 0.0, color="#e6b03c", alpha=0.14)
+        axis.axvline(0.0, color="#d17a20", ls="--", lw=1.0)
+        axis.axhline(0.0, color="#777777", ls="--", lw=0.8)
+        axis.grid(alpha=0.2)
+        axis.set_ylabel(metric_label)
+
+    if n > 0:
+        if sm_avg is not None and mode == "both":
+            ax_mean.plot(result.time_s, raw_avg.mean, color="#147e88", lw=0.8, alpha=0.35, label="Mean (raw)")
+            plot_average(ax_mean, result.time_s, sm_avg, "#0d5259", f"Mean ± SEM ({result.params.smooth_s:g} s)")
+        else:
+            suffix = f" ({result.params.smooth_s:g} s)" if use_smoothed else ""
+            plot_average(ax_mean, result.time_s, active_avg, "#0d5259" if use_smoothed else "#147e88", f"Mean ± SEM{suffix}")
+        ax_mean.legend(loc="upper right")
+
+        for idx, (num, trace) in enumerate(zip(active_avg.numbers, active_avg.trials)):
+            col = SWEEP_MULTI_INFUSION_PALETTE[idx % len(SWEEP_MULTI_INFUSION_PALETTE)]
+            lbl = f"Inf {num}" if n <= 12 else ("Individual infusions" if idx == 0 else None)
+            ax_indiv.plot(result.time_s, trace, color=col, lw=1.1, alpha=0.85 if n <= 6 else 0.55, label=lbl)
+        if ax_indiv.get_legend_handles_labels()[0]:
+            ax_indiv.legend(loc="upper right", ncol=min(6, max(1, n)), fontsize=8)
+    else:
+        ax_mean.text(0.5, 0.5, "No eligible infusion epochs", ha="center", va="center", transform=ax_mean.transAxes)
+        ax_indiv.text(0.5, 0.5, "No eligible infusion epochs", ha="center", va="center", transform=ax_indiv.transAxes)
+
+    ax_mean.set_title(f"Mean ± SEM · {n}/{detected} infusions included")
+    ax_indiv.set_title("Individual infusions aligned to syringe onset")
+    ax_indiv.set_xlabel("Time from infusion onset (s)")
+    ax_indiv.set_xlim(-result.params.pre_s, result.params.post_s)
+
+    baseline_label = (
+        "Whole-sweep exp bleach detrend + pre-infusion mean"
+        if result.sweep_bleach_detrend
+        else dict((key, label) for key, label, _ in INFUSION_BASELINE_MODES).get(result.effective_baseline_mode, result.effective_baseline_mode)
+    )
+    overlap_label = "Overlap allowed" if result.params.allow_overlap else "Non-overlapping only"
+    figure.suptitle(
+        f"{result.params.fp_color.capitalize()} {metric_label} · Multiple infusions · {result.source_h5.name} ({result.sweep_name})\n"
+        f"Baseline [−{result.params.pre_s:g}, 0) s, Recording [0, +{result.params.post_s:g}] s · {baseline_label} · {overlap_label}",
+        fontsize=10.5,
+    )
+    checkpoint(cancel)
+    figure.savefig(folder / "multi_infusion_summary.png", dpi=150)
     figure.clear()
 
 

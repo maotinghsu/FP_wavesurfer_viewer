@@ -26,6 +26,7 @@ from .gonogo_multi import (
 from .gonogo_multi_export import export_gonogo_multi
 from .gonogo_multi_view import GoNoGoMultiPanel, ScanGoNoGoDialog
 from .infusion_bleach import analyze_infusion_bleach
+from .infusions import analyze_sweep_multi_infusions
 from .infusion_multi import (
     MultiSweepCache,
     compute_multi_infusions,
@@ -41,16 +42,19 @@ from .processing import PROCESSING_MODES, Cancelled, Parameters, Processed, chec
 from .settings import (PROJECT_ROOT, load_gonogo_multi_settings, load_gonogo_settings,
                        load_infusion_bleach_settings,
                        load_infusion_multi_settings, load_lick_qc_notes, load_lick_settings,
+                       load_multi_infusion_settings,
                        load_overview_settings, load_overview_native_settings, load_settings,
                        load_tone_settings, load_view_settings, save_lick_qc_notes, save_settings)
 from .sync import manual_alignment
 from .video import VideoDecoder
 from .analysis_views import (
     ChannelPanel,
+    DarkBaselineSelector,
     GoNoGoPanel,
     InfusionBleachPanel,
     LickPanel,
     RewardPanel,
+    SweepMultiInfusionPanel,
     TTLChannelOverlay,
     TonePanel,
 )
@@ -159,6 +163,8 @@ class MainWindow(W.QMainWindow):
         self._tone_pending = False
         self._gonogo_revision = 0
         self._gonogo_pending = False
+        self._sweep_multi_infusion_revision = 0
+        self._sweep_multi_infusion_pending = False
         self._analysis_revision = 0
         self._qc_pending = False
         self._qc_revision = 0
@@ -384,6 +390,15 @@ class MainWindow(W.QMainWindow):
         self.bleach_detrend_check.toggled.connect(self._mark_dirty)
         processing.addRow(self.bleach_detrend_check)
 
+        self.dark_baseline_selector = DarkBaselineSelector(
+            enabled=params.dark_baseline_enabled,
+            path=params.dark_baseline_path,
+            sweep=params.dark_baseline_sweep,
+            default_dir=self.root,
+        )
+        self.dark_baseline_selector.changed.connect(self._mark_dirty)
+        processing.addRow(self.dark_baseline_selector)
+
         self.apply_button = W.QPushButton("Load / Apply parameters")
         self.apply_button.setStyleSheet("background:#147d80;color:white;font-weight:600;padding:8px;")
         self.apply_button.clicked.connect(self.apply)
@@ -561,6 +576,12 @@ class MainWindow(W.QMainWindow):
         self.gonogo_panel.requested.connect(self.compute_gonogo)
         self.gonogo_panel.changed.connect(self._gonogo_changed)
         self.plot_tabs.addTab(self.gonogo_panel, "Go/NoGo")
+        self.multi_infusion_panel = SweepMultiInfusionPanel(load_multi_infusion_settings(self.settings_path))
+        self.multi_infusion_panel.requested.connect(self.compute_sweep_multi_infusions)
+        self.multi_infusion_panel.changed.connect(self._sweep_multi_infusion_changed)
+        self.multi_infusion_panel.display_changed.connect(self._save_preferences)
+        self.multi_infusion_panel.seek_requested.connect(self.seek)
+        self.plot_tabs.addTab(self.multi_infusion_panel, "Multiple infusions")
         vertical.addWidget(self.plot_tabs)
         vertical.setSizes([250, 530])
         self.plots = {}
@@ -648,7 +669,9 @@ class MainWindow(W.QMainWindow):
         splitter.setSizes([330, 1040])
         splitter.setStretchFactor(1, 1)
 
-        self.infusion_multi_panel = InfusionMultiPanel(params, load_infusion_multi_settings(self.settings_path))
+        self.infusion_multi_panel = InfusionMultiPanel(
+            params, load_infusion_multi_settings(self.settings_path), default_dir=self.root
+        )
         self.infusion_multi_panel.run_requested.connect(self.compute_infusion_multi)
         self.infusion_multi_panel.export_requested.connect(self.export_infusion_multi)
         self.infusion_multi_panel.add_files_requested.connect(self.add_multi_files)
@@ -658,7 +681,9 @@ class MainWindow(W.QMainWindow):
         self.infusion_multi_panel.settings_changed.connect(self._infusion_multi_changed)
         self.mode_stack.addWidget(self.infusion_multi_panel)
 
-        self.gonogo_multi_panel = GoNoGoMultiPanel(params, load_gonogo_multi_settings(self.settings_path))
+        self.gonogo_multi_panel = GoNoGoMultiPanel(
+            params, load_gonogo_multi_settings(self.settings_path), default_dir=self.root
+        )
         self.gonogo_multi_panel.run_requested.connect(self.compute_gonogo_multi)
         self.gonogo_multi_panel.export_requested.connect(self.export_gonogo_multi)
         self.gonogo_multi_panel.add_files_requested.connect(self.add_gonogo_files)
@@ -758,6 +783,9 @@ class MainWindow(W.QMainWindow):
             ttl_dark_avg_ms=self.ttl_dark_avg_ms.value(),
             ttl_subtract_dark=self.ttl_subtract_dark.isChecked(),
             bleach_detrend=self.bleach_detrend_check.isChecked(),
+            dark_baseline_enabled=self.dark_baseline_selector.is_enabled(),
+            dark_baseline_path=self.dark_baseline_selector.file_path(),
+            dark_baseline_sweep=self.dark_baseline_selector.sweep_name(),
             **{key: control.value() for key, control in self.extra_channels.items()},
         )
 
@@ -806,6 +834,7 @@ class MainWindow(W.QMainWindow):
         self.bleach_panel.controls.setEnabled(available and not busy and not self.dirty)
         self.tone_panel.controls.setEnabled(available and not busy and not self.dirty)
         self.gonogo_panel.controls.setEnabled(available and not busy and not self.dirty)
+        self.multi_infusion_panel.controls.setEnabled(available and not busy and not self.dirty)
         self.channel_panel.selector.setEnabled(available and not busy)
         self.overview_native.selector.setEnabled(available and not busy)
         self.qc_panel.controls.setEnabled(available and not busy and not self.dirty and self.qc_panel.reward is not None)
@@ -837,6 +866,8 @@ class MainWindow(W.QMainWindow):
             self.compute_tones()
         if self._gonogo_pending and self.job is None:
             self.compute_gonogo()
+        if self._sweep_multi_infusion_pending and self.job is None:
+            self.compute_sweep_multi_infusions()
         if self._qc_pending and self.preview and not self._closing and self.job is None:
             self._request_qc()
 
@@ -934,12 +965,15 @@ class MainWindow(W.QMainWindow):
                 source.setCurrentIndex(source.findData(self._reward_source_preference))
         self.reward_panel.clear()
         self.reward_panel.set_sweep_bleach_active(False)
+        self.dark_baseline_selector.set_result_info(None)
         self._clear_licks()
         self._clear_infusion_bleach()
         self._clear_tones()
         self.tone_panel.set_sweep_bleach_active(False)
         self._clear_gonogo()
         self.gonogo_panel.set_sweep_bleach_active(False)
+        self._clear_sweep_multi_infusions()
+        self.multi_infusion_panel.set_sweep_bleach_active(False)
         self.channel_panel.set_recording()
         self.overview_native.set_recording()
         for curve in self.curves.values():
@@ -957,13 +991,21 @@ class MainWindow(W.QMainWindow):
         folder = W.QFileDialog.getExistingDirectory(self, "Choose data folder", str(self.root if self.root.is_dir() else self.root.parent))
         if folder:
             self.root = Path(folder)
+            self._sync_dark_default_dirs()
             self.scan()
 
     def browse_h5(self):
         file, _ = W.QFileDialog.getOpenFileName(self, "Choose WaveSurfer recording", str(self.root), "WaveSurfer (*.h5)")
         if file:
             self.root = Path(file)
+            self._sync_dark_default_dirs()
             self.scan()
+
+    def _sync_dark_default_dirs(self):
+        base_dir = self.root if self.root.is_dir() else self.root.parent
+        self.dark_baseline_selector.set_default_dir(base_dir)
+        self.infusion_multi_panel.dark_baseline_selector.set_default_dir(base_dir)
+        self.gonogo_multi_panel.dark_baseline_selector.set_default_dir(base_dir)
 
     def browse_session(self):
         folder = W.QFileDialog.getExistingDirectory(self, "Choose TwoCamera session folder", str(self.root if self.root.is_dir() else self.root.parent))
@@ -989,6 +1031,8 @@ class MainWindow(W.QMainWindow):
             self.tone_panel.controls.setEnabled(False)
             self._clear_gonogo("Apply FP parameters before updating Go/NoGo analysis.")
             self.gonogo_panel.controls.setEnabled(False)
+            self._clear_sweep_multi_infusions("Apply FP parameters before updating multiple infusion analysis.")
+            self.multi_infusion_panel.controls.setEnabled(False)
             self.export_button.setEnabled(False)
             self.status_label.setText("Parameters changed. Click Load / Apply to update the displayed preview.")
 
@@ -1099,18 +1143,26 @@ class MainWindow(W.QMainWindow):
         self.reward_panel.set_sweep_bleach_active(bleach_active)
         self.tone_panel.set_sweep_bleach_active(bleach_active)
         self.gonogo_panel.set_sweep_bleach_active(bleach_active)
+        self.multi_infusion_panel.set_sweep_bleach_active(bleach_active)
         self.plots["dark"].setLabel("left", "Dark bg", units=raw.unit)
 
         if red is None and green is not None:
-            for combo in (self.reward_panel.fp_color, self.tone_panel.color, self.bleach_panel.color, self.gonogo_panel.color):
+            for combo in (self.reward_panel.fp_color, self.tone_panel.color, self.bleach_panel.color,
+                          self.gonogo_panel.color, self.multi_infusion_panel.color):
                 if combo.currentData() == "red":
                     with QtCore.QSignalBlocker(combo):
                         combo.setCurrentIndex(max(0, combo.findData("green")))
         elif green is None and red is not None:
-            for combo in (self.reward_panel.fp_color, self.tone_panel.color, self.bleach_panel.color, self.gonogo_panel.color):
+            for combo in (self.reward_panel.fp_color, self.tone_panel.color, self.bleach_panel.color,
+                          self.gonogo_panel.color, self.multi_infusion_panel.color):
                 if combo.currentData() == "green":
                     with QtCore.QSignalBlocker(combo):
                         combo.setCurrentIndex(max(0, combo.findData("red")))
+        if len(raw.syringe_intervals) > 0:
+            self._clear_sweep_multi_infusions("Calculating multiple infusion responses…")
+            self._sweep_multi_infusion_pending = True
+        else:
+            self._clear_sweep_multi_infusions("No syringe pump pulses detected in this sweep.")
 
         self._toggle_optional()
         self.plots["raw"].setLabel("left", "Raw FP", units=raw.unit)
@@ -1148,17 +1200,29 @@ class MainWindow(W.QMainWindow):
         if preview.alignment.usable and preview.session.cameras:
             initial = max(float(preview.alignment.to_ws(c.host_times[0])) for c in preview.session.cameras)
         self.seek(initial)
+        dark_infos = [
+            proc.dark_baseline
+            for proc in (preview.processed, preview.green_processed)
+            if proc is not None and proc.dark_baseline is not None
+        ]
+        self.dark_baseline_selector.set_result_info(dark_infos)
+        dark_note = (
+            " Dark env baseline subtracted ("
+            + ", ".join(f"{d.fp_color} {d.short_summary()}" for d in dark_infos)
+            + ")."
+            if dark_infos else ""
+        )
         bleach_note = " Whole-sweep exp bleach detrending active for events." if bleach_active else ""
         if preview.params.processing_mode == "interleaved_ttl":
             sub_note = "dark-subtracted" if preview.params.ttl_subtract_dark else "dark background unsubtracted"
             self.notes_label.setText(
                 f"Interleaved TTL FP (skip {preview.params.ttl_skip_ms:g} ms, avg {preview.params.ttl_avg_ms:g} ms, {sub_note})."
-                f"{bleach_note} Timing is a preview estimate."
+                f"{dark_note}{bleach_note} Timing is a preview estimate."
             )
         else:
             self.notes_label.setText(
                 f"Demodulated FP. Shaded {primary.edge_margin_s:g} s filter edges are excluded from the default Y fit and event analysis."
-                f"{bleach_note} Timing is a preview estimate."
+                f"{dark_note}{bleach_note} Timing is a preview estimate."
             )
         try:
             self._save_preferences()
@@ -1231,6 +1295,14 @@ class MainWindow(W.QMainWindow):
                 )
                 lines.extend(ti.warnings)
         for color_label, proc in (("Red", self.preview.processed), ("Green", self.preview.green_processed)):
+            if proc is not None and proc.dark_baseline is not None:
+                db = proc.dark_baseline
+                lines.append(
+                    f"{color_label} dark env baseline: {db.short_summary()} "
+                    f"({Path(db.source_h5).name} · {db.sweep_name}, ch {db.fp_channel}, {db.sample_count:,} samples)"
+                )
+                lines.extend(db.warnings)
+        for color_label, proc in (("Red", self.preview.processed), ("Green", self.preview.green_processed)):
             if proc is not None and proc.sweep_bleach is not None:
                 sb = proc.sweep_bleach
                 fp = sb.fit_params
@@ -1275,7 +1347,8 @@ class MainWindow(W.QMainWindow):
                           tone=self.tone_panel.parameters(), infusion_bleach=self.bleach_panel.parameters(),
                           infusion_multi=self.infusion_multi_panel.parameters(),
                           gonogo=self.gonogo_panel.parameters(),
-                          gonogo_multi=self.gonogo_multi_panel.parameters())
+                          gonogo_multi=self.gonogo_multi_panel.parameters(),
+                          multi_infusion=self.multi_infusion_panel.parameters())
         except (OSError, ValueError) as exc:
             if hasattr(self, "diagnostics"):
                 self.diagnostics.appendPlainText(f"Preferences could not be saved: {exc}")
@@ -1957,6 +2030,55 @@ class MainWindow(W.QMainWindow):
         self._job(lambda cancel, progress: analyze_infusion_bleach(preview, params, cancel, progress),
                   loaded, cancelled, failed)
 
+    def _clear_sweep_multi_infusions(self, message=None):
+        self._sweep_multi_infusion_revision += 1
+        self._sweep_multi_infusion_pending = False
+        if message is None:
+            self.multi_infusion_panel.clear()
+        else:
+            self.multi_infusion_panel.clear(message)
+
+    def _sweep_multi_infusion_changed(self):
+        self._clear_sweep_multi_infusions("Settings changed. Click Update infusions to recalculate.")
+        self._save_preferences()
+
+    def compute_sweep_multi_infusions(self):
+        if self.preview is None or self.dirty or self.job is not None or self._closing:
+            return
+        preview, panel = self.preview, self.multi_infusion_panel
+        try:
+            params = panel.parameters()
+            params.validate()
+        except ValueError as exc:
+            self._clear_sweep_multi_infusions(str(exc))
+            self._error(str(exc))
+            return
+        self._clear_sweep_multi_infusions("Calculating multiple infusion responses…")
+        revision = self._sweep_multi_infusion_revision
+
+        def loaded(result):
+            if revision == self._sweep_multi_infusion_revision:
+                panel.display(result)
+                self._save_preferences()
+                inc = len(result.display.numbers)
+                det = sum(1 for ev in result.events if ev["onset_s"] > 0.0)
+                self.status_label.setText(f"Multiple infusions ready · {inc}/{det} infusion(s) included.")
+
+        def failed(message):
+            if revision == self._sweep_multi_infusion_revision:
+                panel.clear(message)
+
+        def cancelled():
+            failed("Multiple infusion analysis cancelled. Click Update infusions to retry.")
+            self.status_label.setText("Multiple infusion analysis cancelled.")
+
+        self._job(
+            lambda cancel, progress: analyze_sweep_multi_infusions(preview, params, cancel, progress),
+            loaded,
+            cancelled,
+            failed,
+        )
+
     def _stop_decoder(self):
         if self.decoder:
             self.decoder.stop()
@@ -2019,6 +2141,7 @@ class MainWindow(W.QMainWindow):
         self.overview_native.set_time(self.current_time)
         self.qc_panel.set_time(self.current_time)
         self.bleach_panel.set_time(self.current_time)
+        self.multi_infusion_panel.set_time(self.current_time)
         for control, value in ((self.slider, int(self.current_time / self.preview.raw.duration * 1000000)),
                                (self.time_spin, self.current_time)):
             control.blockSignals(True)
@@ -2084,6 +2207,7 @@ class MainWindow(W.QMainWindow):
             self.channel_panel.fit()
             self.overview_native.fit()
             self.bleach_panel.fit()
+            self.multi_infusion_panel.fit()
             target = (self.plots["envelope"] if self.plots["envelope"].isVisible()
                       else next((p for p in self.plots.values() if p.isVisible()), self.plots["envelope"]))
             target.setXRange(0, self.preview.raw.duration, padding=.01)
@@ -2198,10 +2322,12 @@ class MainWindow(W.QMainWindow):
         tone = self.tone_panel.result
         bleach = self.bleach_panel.result
         gonogo = self.gonogo_panel.result
+        multi_infusion = self.multi_infusion_panel.result
         gc.collect()
         self._job(lambda cancel, progress: export_result(PROJECT_ROOT / "exports", preview.raw, preview.session,
                   preview.processed, preview.params, preview.alignment, cancel, progress, reward=reward, lick=lick,
-                  green=preview.green_processed, tone=tone, infusion_bleach=bleach, gonogo=gonogo),
+                  green=preview.green_processed, tone=tone, infusion_bleach=bleach, gonogo=gonogo,
+                  multi_infusion=multi_infusion),
                   lambda path: self.status_label.setText(f"Export saved: {path}"))
 
     def closeEvent(self, event):

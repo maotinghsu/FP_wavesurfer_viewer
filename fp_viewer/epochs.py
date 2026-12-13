@@ -456,3 +456,28 @@ def prepare_event_processed(processed: Processed, baseline_mode: str) -> tuple[P
             True,
         )
     return processed, baseline_mode, BASELINE_DESCRIPTIONS[baseline_mode], False
+
+
+def smooth_trace(values: np.ndarray, output_hz: float, smooth_s: float) -> np.ndarray | None:
+    """Zero-phase NaN-aware centered boxcar smoothing for display; returns None when disabled."""
+    if smooth_s <= 0.0:
+        return None
+    vals = np.asarray(values, dtype=float)
+    if not len(vals):
+        return vals.copy()
+    win = max(1, int(round(float(smooth_s) * float(output_hz)))) | 1
+    if win <= 1:
+        return vals.copy()
+    half = win // 2
+    finite = np.isfinite(vals)
+    safe = np.where(finite, vals, 0.0)
+    csum = np.concatenate(([0.0], np.cumsum(safe)))
+    ccnt = np.concatenate(([0], np.cumsum(finite.astype(np.int64))))
+    idx = np.arange(len(vals))
+    lo = np.maximum(0, idx - half)
+    hi = np.minimum(len(vals), idx + half + 1)
+    counts = ccnt[hi] - ccnt[lo]
+    out = np.full(len(vals), np.nan, dtype=float)
+    valid = (counts > 0) & finite
+    out[valid] = (csum[hi[valid]] - csum[lo[valid]]) / counts[valid]
+    return out

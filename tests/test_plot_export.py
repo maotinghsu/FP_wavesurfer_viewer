@@ -121,6 +121,22 @@ def _populate_all_tabs(win: MainWindow):
     gn_plot.addLegend(offset=(8, 4))
     gn_plot.plot(rt, np.sin(rt) * 2.0, pen=pg.mkPen("#2e8b57", width=2.0), name="Hit (n=5)")
 
+    mi = win.multi_infusion_panel
+    mi.mean_curve.setData(rt, np.sin(rt) * 3.0)
+    mi.lower.setData(rt, np.sin(rt) * 3.0 - 0.4)
+    mi.upper.setData(rt, np.sin(rt) * 3.0 + 0.4)
+    mi.mean_plot.legend.clear()
+    mi.mean_plot.legend.addItem(mi.mean_curve, "Mean ± SEM")
+    mi.mean_baseline_region.setRegion((-5.0, 0.0))
+    mi.mean_baseline_region.show()
+    mi.envelope.setData(rt, 1.5 + 0.1 * np.cos(rt))
+    mi.f0.setData(rt, np.full_like(rt, 1.5))
+    mi.fit_plot.legend.clear()
+    mi.fit_plot.legend.addItem(mi.envelope, "Detrended FP")
+    mi.fit_plot.legend.addItem(mi.f0, "Pre-infusion F₀ (mean)")
+    mi.fit_baseline_region.setRegion((-5.0, 0.0))
+    mi.fit_baseline_region.show()
+
     gmp = win.gonogo_multi_panel
     gw_plot = gmp.within_plots["overlay"]
     gw_plot.addLegend(offset=(8, 4))
@@ -153,6 +169,7 @@ def test_every_figure_exports_in_all_formats(app, tmp_path):
             ("lick_qc", "preview", 4, win.qc_panel.graphics),
             ("infusion_bleach", "preview", 5, win.bleach_panel.graphics),
             ("gonogo", "preview", 6, win.gonogo_panel.graphics),
+            ("multi_infusion", "preview", 7, win.multi_infusion_panel.graphics),
             ("infusion_multi_within", "infusion", 0, win.infusion_multi_panel.within_graphics),
             ("infusion_multi_across", "infusion", 1, win.infusion_multi_panel.across_graphics),
             ("infusion_multi_control_fit", "infusion", 2, win.infusion_multi_panel.ctrl_graphics),

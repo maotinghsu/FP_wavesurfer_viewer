@@ -422,8 +422,8 @@ def test_integrated_tab_qc_exclude_note_and_reload_persistence(app, dual_example
         window.apply()
         wait_for(lambda: window.job is None)
 
-        # Single integrated tab instead of separate Lick-aligned FP and Lick QC tabs, plus Go/NoGo tab.
-        assert window.plot_tabs.count() == 7
+        # Single integrated tab instead of separate Lick-aligned FP and Lick QC tabs, plus Go/NoGo & Multiple infusions tabs.
+        assert window.plot_tabs.count() == 8
         window.plot_tabs.setCurrentWidget(window.lick_workspace)
         assert window.lick_panel.isVisible() and window.qc_panel.isVisible()
 

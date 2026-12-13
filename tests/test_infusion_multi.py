@@ -432,6 +432,7 @@ def test_control_full_sweep_bleach_detrending_accuracy_scaling_alignment_and_exc
         analysis_mode="bleach",
         reference_drug="Saline",
         detrend_with_control=True,
+        control_align="infusion",
         signal="dff",
         smooth_s=0.0,
     )
@@ -531,34 +532,35 @@ def test_control_bleach_constrained_affine_recovery_clamping_and_gui(app, tmp_pa
 
     # 1. Pure KKT unit tests for _fit_constrained_affine
     b_vec = np.linspace(1.30, 1.00, 100)
-    # Interior feasible: a = 0.70, c = +0.40 with b_asymp = 0.40
-    a, c, clamped = _fit_constrained_affine(b_vec, 0.70 * b_vec + 0.40, b_asymp=0.40)
+    # Interior feasible: a = 0.70, c = +0.40 with b_min = 0.85
+    a, c, clamped = _fit_constrained_affine(b_vec, 0.70 * b_vec + 0.40, b_min=0.85, min_f0=1e-4)
     assert clamped is None
     assert a == pytest.approx(0.70, abs=1e-9)
     assert c == pytest.approx(0.40, abs=1e-9)
 
-    # Interior feasible with negative c but positive asymptote (a*b_asymp + c = 0.8*0.5 - 0.15 = 0.25 > 0)
-    a, c, clamped = _fit_constrained_affine(b_vec, 0.80 * b_vec - 0.15, b_asymp=0.50)
+    # Interior feasible with negative c (faster-bleaching sweep) while positive at sweep end b_min=0.90
+    # (a*b_min + c = 1.75*0.90 - 0.95 = 0.625 > min_f0, even though C_asymp at t->inf would be negative)
+    a, c, clamped = _fit_constrained_affine(b_vec, 1.75 * b_vec - 0.95, b_min=0.90, min_f0=1e-4)
     assert clamped is None
-    assert a == pytest.approx(0.80, abs=1e-9)
-    assert c == pytest.approx(-0.15, abs=1e-9)
+    assert a == pytest.approx(1.75, abs=1e-9)
+    assert c == pytest.approx(-0.95, abs=1e-9)
 
     # Rising baseline (negative OLS slope) -> clamped to a = 0, c = mean(y)
     y_rising = 1.50 - 0.30 * (b_vec - 1.0)
-    a, c, clamped = _fit_constrained_affine(b_vec, y_rising, b_asymp=0.40)
+    a, c, clamped = _fit_constrained_affine(b_vec, y_rising, b_min=0.85, min_f0=1e-4)
     assert clamped == "slope"
     assert a == 0.0
     assert c == pytest.approx(float(np.mean(y_rising)), abs=1e-9)
 
-    # Excessive negative asymptote -> clamped onto a*b_asymp + c = 0
-    y_steep = 2.0 * b_vec - 1.20  # unconstrained asymptote at b_asymp=0.40 is 0.8 - 1.2 = -0.4 < 0
-    a, c, clamped = _fit_constrained_affine(b_vec, y_steep, b_asymp=0.40)
-    assert clamped == "asymptote"
+    # Excessive negative sweep-end F0 -> clamped onto a*b_min + c = min_f0
+    y_steep = 2.0 * b_vec - 1.20  # unconstrained at b_min=0.40 is 0.8 - 1.2 = -0.4 < min_f0
+    a, c, clamped = _fit_constrained_affine(b_vec, y_steep, b_min=0.40, min_f0=1e-3)
+    assert clamped == "floor"
     assert a > 0.0
-    assert a * 0.40 + c == pytest.approx(0.0, abs=1e-12)
+    assert a * 0.40 + c == pytest.approx(1e-3, abs=1e-12)
 
     # Flat control curve (var_b == 0) -> constant baseline mean
-    a, c, clamped = _fit_constrained_affine(np.ones(50), np.full(50, 1.25), b_asymp=1.0)
+    a, c, clamped = _fit_constrained_affine(np.ones(50), np.full(50, 1.25), b_min=1.0, min_f0=1e-4)
     assert clamped == "slope"
     assert a == 0.0
     assert c == pytest.approx(1.25, abs=1e-9)
@@ -568,14 +570,14 @@ def test_control_bleach_constrained_affine_recovery_clamping_and_gui(app, tmp_pa
         MultiInfusionParameters(control_scaling="unconstrained").validate()
 
     # 2. End-to-end synthetic multi-infusion comparison with extra non-bleaching constant floor c_true = +0.55 V
-    def bleach_shape_inf_aligned(t_rel: np.ndarray) -> np.ndarray:
-        u = t_rel + 12.0
-        return 0.45 * np.exp(-u / 3.5) + 0.95 * np.exp(-u / 45.0) + 0.35
+    # Physical LED-onset bleaching (t = 0 at WaveSurfer start) despite shifted infusion onsets (10 s vs 12 s)
+    def bleach_shape_sweep_aligned(t: np.ndarray) -> np.ndarray:
+        return 0.45 * np.exp(-t / 3.5) + 0.95 * np.exp(-t / 45.0) + 0.35
 
     def make_affine_env(onset: float, a_true: float, c_true: float, step_frac: float):
         def fn(t, _idx):
             t_rel = t - onset
-            base = a_true * bleach_shape_inf_aligned(t_rel) + c_true
+            base = a_true * bleach_shape_sweep_aligned(t) + c_true
             resp = np.where((t_rel >= 2.0) & (t_rel <= 25.0), step_frac, 0.0)
             return base * (1.0 + resp)
         return fn
@@ -709,6 +711,386 @@ def test_control_bleach_constrained_affine_recovery_clamping_and_gui(app, tmp_pa
         aff_x, _ = mp.ctrl_aff_line.getData()
         assert prop_x is None or len(prop_x) == 0
         assert aff_x is not None and len(aff_x) == 2
+    finally:
+        window.close()
+        wait_for(lambda: not window.isVisible())
+        window.deleteLater()
+        app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_control_bleach_affine_zero_asymptote_faster_treatment(tmp_path):
+    """When control double-exp fits C=0 with slow tau2, faster-bleaching treatment (a>1, c<0) must not clamp to proportional."""
+    from fp_viewer.infusion_bleach import compute_control_fit_diagnostic
+
+    def slow_zero_c_bleach(t_rel: np.ndarray) -> np.ndarray:
+        u = np.maximum(0.0, t_rel + 12.0)
+        return 0.09 * np.exp(-u / 4.0) + 1.50 * np.exp(-u / 600.0)
+
+    def make_env(onset: float, a_true: float, c_true: float, step_frac: float):
+        def fn(t, _idx):
+            t_rel = t - onset
+            base = a_true * slow_zero_c_bleach(t_rel) + c_true
+            resp = np.where((t_rel >= 2.0) & (t_rel <= 20.0), step_frac, 0.0)
+            return base * (1.0 + resp)
+        return fn
+
+    sal_h5 = _write_synth_infusion_h5(
+        tmp_path / "M2" / "M2_Saline_0001.h5", duration_s=55.0, onsets_s=[12.0],
+        red_env_fn=make_env(12.0, 1.0, 0.0, 0.0),
+    )
+    coc_h5 = _write_synth_infusion_h5(
+        tmp_path / "M2" / "M2_Cocaine_0001.h5", duration_s=55.0, onsets_s=[12.0],
+        red_env_fn=make_env(12.0, 1.75, -0.95, 0.08),
+    )
+    entries = [
+        InfusionEntry("m2_sal", sal_h5, "sweep_0001", "M2", "Saline", True),
+        InfusionEntry("m2_coc", coc_h5, "sweep_0001", "M2", "Cocaine", True),
+    ]
+    proc = Parameters(lowpass_hz=5.0, output_hz=20.0)
+    p_prop = MultiInfusionParameters(
+        analysis_mode="bleach", reference_drug="Saline",
+        detrend_with_control=True, control_scaling="proportional", signal="dff",
+    )
+    p_aff = MultiInfusionParameters(
+        analysis_mode="bleach", reference_drug="Saline",
+        detrend_with_control=True, control_scaling="affine", signal="dff",
+    )
+    res_prop = compute_multi_infusions(entries, proc, p_prop)
+    res_aff = compute_multi_infusions(entries, proc, p_aff)
+
+    sal_aff = next(er for er in res_aff.entries if er.entry.entry_id == "m2_sal")
+    coc_aff = next(er for er in res_aff.entries if er.entry.entry_id == "m2_coc")
+    coc_prop = next(er for er in res_prop.entries if er.entry.entry_id == "m2_coc")
+
+    assert coc_aff.status == "included" and coc_aff.bleach is not None
+    assert not any("clamped" in w for w in coc_aff.warnings), coc_aff.warnings
+    assert coc_aff.bleach.control_scale == pytest.approx(1.75, rel=0.06)
+    assert coc_aff.bleach.control_offset == pytest.approx(-0.95, abs=0.10)
+    assert float(np.nanmin(coc_aff.bleach.predicted_f0)) > 1.0
+    # Algebraic consistency: fit_params["C"] matches ctrl.C * scale + offset (not clamped at 0)
+    assert coc_aff.bleach.fit_params["C"] == pytest.approx(
+        sal_aff.bleach.fit_params["C"] * coc_aff.bleach.control_scale + coc_aff.bleach.control_offset,
+        abs=1e-9,
+    )
+    post = (coc_aff.rel_time_s >= 4.0) & (coc_aff.rel_time_s <= 18.0)
+    tail = (coc_aff.rel_time_s >= 24.0) & (coc_aff.rel_time_s <= 38.0)
+    assert float(np.nanmean(coc_aff.dff[post])) == pytest.approx(8.0, abs=0.8)
+    assert float(np.nanmean(coc_aff.dff[tail])) == pytest.approx(0.0, abs=0.8)
+    assert abs(float(np.nanmean(coc_aff.dff[tail]))) < abs(float(np.nanmean(coc_prop.dff[tail]))) - 2.0
+
+    # Step 3 diagnostic matches exact scale/offset and reports no clamp
+    diag = compute_control_fit_diagnostic(coc_aff.bleach, [sal_aff.bleach], control_label="Saline")
+    assert diag.aff_clamped is None
+    assert diag.aff_scale == pytest.approx(coc_aff.bleach.control_scale, rel=1e-9)
+    assert diag.aff_offset == pytest.approx(coc_aff.bleach.control_offset, abs=1e-9)
+    assert "[clamped" not in diag.affine_equation
+
+
+def test_control_bleach_before_infusion_relative_baseline_window_and_gui(app, tmp_path, monkeypatch):
+    """Before 1st infusion (rel) selects a pre-infusion period relative to each sweep's 1st infusion for Saline linear fit."""
+    from fp_viewer.infusion_bleach import compute_control_fit_diagnostic
+    from fp_viewer.settings import load_infusion_multi_settings
+
+    def true_bleach(t: np.ndarray) -> np.ndarray:
+        return 0.70 * np.exp(-t / 5.0) + 0.50 * np.exp(-t / 45.0) + 0.80
+
+    def make_drug_env(onset: float, a_true: float, c_true: float, step_frac: float, startup_bump: bool):
+        def fn(t, _idx):
+            t_rel = t - onset
+            base = a_true * true_bleach(t) + c_true
+            if startup_bump:
+                # Large early artifact in [0, 3.5) s that corrupts a [0, onset) fit but lies outside [-7, -1) s
+                base = base + np.where(t < 3.5, 0.75, 0.0)
+            resp = np.where((t_rel >= 2.0) & (t_rel <= 20.0), step_frac, 0.0)
+            return base * (1.0 + resp)
+        return fn
+
+    sal_h5 = _write_synth_infusion_h5(
+        tmp_path / "M3" / "M3_Saline_0001.h5", duration_s=55.0, onsets_s=[14.0],
+        red_env_fn=make_drug_env(14.0, 1.0, 0.0, 0.0, startup_bump=False),
+    )
+    drug1_h5 = _write_synth_infusion_h5(
+        tmp_path / "M3" / "M3_Cocaine_0001.h5", duration_s=55.0, onsets_s=[12.0],
+        red_env_fn=make_drug_env(12.0, 0.70, 0.40, 0.15, startup_bump=True),
+    )
+    drug2_h5 = _write_synth_infusion_h5(
+        tmp_path / "M3" / "M3_CocaineShort_0001.h5", duration_s=55.0, onsets_s=[5.0],
+        red_env_fn=make_drug_env(5.0, 0.70, 0.40, 0.15, startup_bump=False),
+    )
+    entries = [
+        InfusionEntry("m3_sal", sal_h5, "sweep_0001", "M3", "Saline", True),
+        InfusionEntry("m3_coc", drug1_h5, "sweep_0001", "M3", "Cocaine", True),
+        InfusionEntry("m3_short", drug2_h5, "sweep_0001", "M3", "CocaineShort", True),
+    ]
+    proc = Parameters(lowpass_hz=5.0, output_hz=20.0)
+
+    # Validation checks on relative pre-infusion window bounds
+    for bad in (
+        MultiInfusionParameters(baseline_window="before_infusion", baseline_rel_start_s=-5.0, baseline_rel_end_s=-5.0),
+        MultiInfusionParameters(baseline_window="before_infusion", baseline_rel_start_s=-2.0, baseline_rel_end_s=-5.0),
+        MultiInfusionParameters(baseline_window="before_infusion", baseline_rel_start_s=0.0, baseline_rel_end_s=0.0),
+        MultiInfusionParameters(baseline_window="before_infusion", baseline_rel_start_s=-5.0, baseline_rel_end_s=1.0),
+    ):
+        with pytest.raises(ValueError, match="Pre-infusion baseline"):
+            bad.validate()
+
+    p_auto = MultiInfusionParameters(
+        analysis_mode="bleach", reference_drug="Saline",
+        detrend_with_control=True, control_scaling="affine", signal="dff",
+        baseline_window="auto_pre_infusion",
+    )
+    p_rel = MultiInfusionParameters(
+        analysis_mode="bleach", reference_drug="Saline",
+        detrend_with_control=True, control_scaling="affine", signal="dff",
+        baseline_window="before_infusion",
+        baseline_rel_start_s=-7.0,
+        baseline_rel_end_s=-1.0,
+    )
+    res_auto = compute_multi_infusions(entries, proc, p_auto)
+    res_rel = compute_multi_infusions(entries, proc, p_rel)
+
+    sal_rel = next(er for er in res_rel.entries if er.entry.entry_id == "m3_sal")
+    coc_auto = next(er for er in res_auto.entries if er.entry.entry_id == "m3_coc")
+    coc_rel = next(er for er in res_rel.entries if er.entry.entry_id == "m3_coc")
+    short_rel = next(er for er in res_rel.entries if er.entry.entry_id == "m3_short")
+
+    # Cocaine (1st inf at 12.0 s) resolves strictly to [5.0, 11.0) s = [-7.0, -1.0) s rel, avoiding [0, 3.5) s startup artifact
+    assert coc_rel.status == "included" and coc_rel.bleach is not None
+    assert coc_rel.bleach.fit_start_s == pytest.approx(5.0, abs=0.02)
+    assert coc_rel.bleach.fit_end_s == pytest.approx(11.0, abs=0.02)
+    assert coc_rel.bleach.control_scale == pytest.approx(0.70, rel=0.05)
+    assert coc_rel.bleach.control_offset == pytest.approx(0.40, abs=0.06)
+    assert coc_rel.bleach.fit_r2 > 0.99
+    post = (coc_rel.rel_time_s >= 4.0) & (coc_rel.rel_time_s <= 18.0)
+    assert float(np.nanmean(coc_rel.dff[post])) == pytest.approx(15.0, abs=0.8)
+    # Selecting [-7, -1) s beats [0, 12) s auto_pre_infusion which was corrupted by the startup bump
+    assert abs(float(np.nanmean(coc_rel.dff[post])) - 15.0) < abs(float(np.nanmean(coc_auto.dff[post])) - 15.0) - 3.0
+
+    # Shorter pre-infusion sweep (1st inf at 5.0 s) clamps [-7, -1) s cleanly to [margin, 4.0) s with warning
+    assert short_rel.status == "included" and short_rel.bleach is not None
+    assert short_rel.bleach.fit_start_s == pytest.approx(short_rel.edge_margin_s, abs=0.02)
+    assert short_rel.bleach.fit_end_s == pytest.approx(4.0, abs=0.02)
+    assert any("Clamped pre-infusion baseline" in w for w in short_rel.warnings)
+
+    # Step 3 diagnostic scatter points lie strictly inside [-7.0, -1.0) s
+    diag = compute_control_fit_diagnostic(coc_rel.bleach, [sal_rel.bleach], control_label="Saline")
+    assert float(np.min(diag.scatter_rel_t)) >= -7.05
+    assert float(np.max(diag.scatter_rel_t)) <= -0.95
+    assert diag.aff_scale == pytest.approx(coc_rel.bleach.control_scale, rel=1e-9)
+
+    # Dataset JSON round-trip preserves before_infusion and rel start/end
+    ds_path = tmp_path / "rel_base_ds.json"
+    save_dataset(ds_path, entries, p_rel, proc)
+    _, loaded_p, _, _ = load_dataset(ds_path)
+    assert loaded_p.baseline_window == "before_infusion"
+    assert loaded_p.baseline_rel_start_s == pytest.approx(-7.0)
+    assert loaded_p.baseline_rel_end_s == pytest.approx(-1.0)
+
+    # GUI integration: switching Baseline toggles Pre-inf (s) spinboxes, persists settings, and updates Step 3 card
+    monkeypatch.setattr("fp_viewer.gui.PROJECT_ROOT", tmp_path)
+    settings_path = tmp_path / "rel_settings.json"
+    window = MainWindow(settings_path=settings_path, auto_discover=False, initial_mode="infusion")
+    try:
+        window.show()
+        mp = window.infusion_multi_panel
+        mp.output_hz.setValue(20.0)
+        mp.lowpass_hz.setValue(5.0)
+        window.add_multi_files([sal_h5, drug1_h5])
+        wait_for(lambda: window.job is None)
+
+        mp.reference_drug.setCurrentIndex(mp.reference_drug.findData("Saline"))
+        mp.detrend_with_control.setChecked(True)
+        mp.control_scaling.setCurrentIndex(mp.control_scaling.findData("affine"))
+        assert mp._rel_base_widget.isHidden() and not mp._sweep_base_widget.isHidden()
+
+        mp.baseline_window.setCurrentIndex(mp.baseline_window.findData("before_infusion"))
+        assert not mp._rel_base_widget.isHidden() and mp._sweep_base_widget.isHidden()
+        mp.baseline_rel_start.setValue(-7.0)
+        mp.baseline_rel_end.setValue(-1.0)
+
+        mp.run_button.click()
+        wait_for(lambda: window.job is None and mp.result is not None, seconds=25)
+        mp.view_tabs.setCurrentIndex(2)
+        app.processEvents()
+        eq_txt = mp.ctrl_equation_label.text()
+        assert "-7.0 to -1.0 s rel" in eq_txt, eq_txt
+        assert "sweep 5.0–11.0 s" in eq_txt, eq_txt
+
+        saved_multi = load_infusion_multi_settings(settings_path)
+        assert saved_multi.baseline_window == "before_infusion"
+        assert saved_multi.baseline_rel_start_s == pytest.approx(-7.0)
+        assert saved_multi.baseline_rel_end_s == pytest.approx(-1.0)
+    finally:
+        window.close()
+        wait_for(lambda: not window.isVisible())
+        window.deleteLater()
+        app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_control_bleach_sweep_onset_alignment_different_infusion_delays(app, tmp_path, monkeypatch):
+    """WaveSurfer-onset (t = 0) control alignment matches LED bleaching across experiments with different infusion delays."""
+    from fp_viewer.infusion_bleach import compute_control_fit_diagnostic
+    from fp_viewer.settings import load_infusion_multi_settings
+
+    # Validation rejects unknown control_align
+    with pytest.raises(ValueError, match="control alignment"):
+        MultiInfusionParameters(control_align="midnight").validate()
+
+    # Physical bleaching starts at WaveSurfer onset t = 0 even though Saline infuses at 15 s and Cocaine at 10 s
+    def led_bleach(t: np.ndarray) -> np.ndarray:
+        return 0.65 * np.exp(-t / 4.0) + 0.80 * np.exp(-t / 50.0) + 0.45
+
+    def make_env(onset: float, a_true: float, c_true: float, step_frac: float):
+        def fn(t, _idx):
+            t_rel = t - onset
+            base = a_true * led_bleach(t) + c_true
+            resp = np.where((t_rel >= 2.0) & (t_rel <= 22.0), step_frac, 0.0)
+            return base * (1.0 + resp)
+        return fn
+
+    sal_h5 = _write_synth_infusion_h5(
+        tmp_path / "M4" / "M4_Saline_0001.h5", duration_s=60.0, onsets_s=[15.0],
+        red_env_fn=make_env(15.0, 1.0, 0.0, 0.0),
+    )
+    coc_h5 = _write_synth_infusion_h5(
+        tmp_path / "M4" / "M4_Cocaine_0001.h5", duration_s=60.0, onsets_s=[10.0],
+        red_env_fn=make_env(10.0, 1.60, -0.60, 0.15),
+    )
+    entries = [
+        InfusionEntry("m4_sal", sal_h5, "sweep_0001", "M4", "Saline", True),
+        InfusionEntry("m4_coc", coc_h5, "sweep_0001", "M4", "Cocaine", True),
+    ]
+    proc = Parameters(lowpass_hz=5.0, output_hz=20.0)
+
+    # Fit on identical WaveSurfer data-onset baseline [0, 9] s (analogous to 0-10 min before earliest infusion)
+    p_sweep = MultiInfusionParameters(
+        analysis_mode="bleach",
+        reference_drug="Saline",
+        detrend_with_control=True,
+        control_scaling="affine",
+        control_align="sweep",
+        baseline_window="manual",
+        baseline_start_s=0.0,
+        baseline_end_s=9.0,
+        signal="dff",
+    )
+    p_inf = MultiInfusionParameters(
+        analysis_mode="bleach",
+        reference_drug="Saline",
+        detrend_with_control=True,
+        control_scaling="affine",
+        control_align="infusion",
+        baseline_window="manual",
+        baseline_start_s=0.0,
+        baseline_end_s=9.0,
+        signal="dff",
+    )
+    res_sweep = compute_multi_infusions(entries, proc, p_sweep)
+    res_inf = compute_multi_infusions(entries, proc, p_inf)
+
+    sal_sw = next(er for er in res_sweep.entries if er.entry.entry_id == "m4_sal")
+    coc_sw = next(er for er in res_sweep.entries if er.entry.entry_id == "m4_coc")
+    coc_inf = next(er for er in res_inf.entries if er.entry.entry_id == "m4_coc")
+
+    # WaveSurfer-onset alignment recovers exact affine parameters, R^2 ~ 1, +15% post-infusion step, and flat 0% tail
+    assert coc_sw.status == "included" and coc_sw.bleach is not None
+    assert coc_sw.bleach.control_align == "sweep"
+    assert coc_sw.bleach.fit_start_s == pytest.approx(coc_sw.edge_margin_s, abs=0.02)
+    assert coc_sw.bleach.fit_end_s == pytest.approx(9.0, abs=0.02)
+    assert coc_sw.bleach.control_scale == pytest.approx(1.60, rel=0.05)
+    assert coc_sw.bleach.control_offset == pytest.approx(-0.60, abs=0.08)
+    assert coc_sw.bleach.fit_r2 > 0.995
+    # Output traces are STILL aligned to 1st infusion onset (t_rel = 0 at 10 s for Cocaine, 15 s for Saline)
+    pre_sw = (coc_sw.rel_time_s >= -8.0) & (coc_sw.rel_time_s <= -1.2)
+    post_sw = (coc_sw.rel_time_s >= 4.0) & (coc_sw.rel_time_s <= 20.0)
+    tail_sw = (coc_sw.rel_time_s >= 28.0) & (coc_sw.rel_time_s <= 45.0)
+    assert float(np.nanmean(coc_sw.dff[pre_sw])) == pytest.approx(0.0, abs=0.4)
+    assert float(np.nanmean(coc_sw.dff[post_sw])) == pytest.approx(15.0, abs=0.8)
+    assert float(np.nanmean(coc_sw.dff[tail_sw])) == pytest.approx(0.0, abs=0.8)
+
+    # Infusion-aligned B(t) compares Cocaine 0-9 s against Saline 5-14 s -> worse fit & large fake tail drift
+    assert coc_inf.bleach is not None and coc_inf.bleach.control_align == "infusion"
+    assert coc_sw.bleach.fit_r2 > coc_inf.bleach.fit_r2 + 0.02
+    assert abs(float(np.nanmean(coc_sw.dff[tail_sw]))) < abs(float(np.nanmean(coc_inf.dff[tail_sw]))) - 3.0
+
+    # Diagnostic reproduces exact sweep-aligned fit
+    diag = compute_control_fit_diagnostic(coc_sw.bleach, [sal_sw.bleach], control_label="Saline")
+    assert diag.control_align == "sweep"
+    assert diag.aff_scale == pytest.approx(coc_sw.bleach.control_scale, rel=1e-9)
+    assert diag.aff_offset == pytest.approx(coc_sw.bleach.control_offset, abs=1e-9)
+
+    # Manual baseline extending past 1st infusion emits explicit safety warning
+    p_past = MultiInfusionParameters(
+        analysis_mode="bleach",
+        reference_drug="Saline",
+        detrend_with_control=True,
+        control_scaling="affine",
+        control_align="sweep",
+        baseline_window="manual",
+        baseline_start_s=0.0,
+        baseline_end_s=12.0,
+    )
+    res_past = compute_multi_infusions(entries, proc, p_past)
+    coc_past = next(er for er in res_past.entries if er.entry.entry_id == "m4_coc")
+    assert any("extends past 1st infusion onset" in w for w in coc_past.warnings), coc_past.warnings
+
+    # Dataset JSON round-trip & export CSV/JSON record control_align
+    ds_path = tmp_path / "sweep_align_ds.json"
+    save_dataset(ds_path, entries, p_sweep, proc)
+    _, loaded_p, _, _ = load_dataset(ds_path)
+    assert loaded_p.control_align == "sweep"
+
+    out_dir = export_infusion_multi(tmp_path / "exports_sw", res_sweep)
+    with (out_dir / "entry_fit_diagnostics.csv").open("r", encoding="utf-8") as fh:
+        by_diag = {r["entry_id"]: r for r in csv.DictReader(fh)}
+    assert by_diag["m4_sal"]["control_align"] == "sweep"
+    assert by_diag["m4_coc"]["control_align"] == "sweep"
+    meta = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["parameters"]["control_align"] == "sweep"
+    assert "WaveSurfer onset t=0" in meta["model_label"]
+
+    # GUI integration: Control align combo visibility, default sweep, switching to infusion, Step 3 card & persistence
+    monkeypatch.setattr("fp_viewer.gui.PROJECT_ROOT", tmp_path)
+    settings_path = tmp_path / "sweep_align_settings.json"
+    window = MainWindow(settings_path=settings_path, auto_discover=False, initial_mode="infusion")
+    try:
+        window.show()
+        mp = window.infusion_multi_panel
+        mp.output_hz.setValue(20.0)
+        mp.lowpass_hz.setValue(5.0)
+        window.add_multi_files([sal_h5, coc_h5])
+        wait_for(lambda: window.job is None)
+
+        mp.reference_drug.setCurrentIndex(mp.reference_drug.findData("Saline"))
+        assert mp.control_align.isHidden()
+        mp.detrend_with_control.setChecked(True)
+        assert (not mp.control_align.isHidden()) and mp.control_align.isEnabled()
+        assert mp.control_align.currentData() == "sweep"
+        mp.control_scaling.setCurrentIndex(mp.control_scaling.findData("affine"))
+        mp.baseline_window.setCurrentIndex(mp.baseline_window.findData("manual"))
+        mp.baseline_start.setValue(0.0)
+        mp.baseline_end.setValue(9.0)
+
+        mp.run_button.click()
+        wait_for(lambda: window.job is None and mp.result is not None, seconds=25)
+        assert "[t=0]" in mp.across_summary.text()
+        mp.view_tabs.setCurrentIndex(2)
+        app.processEvents()
+        eq_txt = mp.ctrl_equation_label.text()
+        assert "aligned at WaveSurfer onset t=0" in eq_txt, eq_txt
+        assert mp._ctrl_diag is not None
+        assert mp._ctrl_diag.control_align == "sweep"
+        assert mp._ctrl_diag.aff_r2 > 0.995
+
+        # Switch to 1st infusion onset, re-run, verify card and settings persistence
+        mp.control_align.setCurrentIndex(mp.control_align.findData("infusion"))
+        mp.run_button.click()
+        wait_for(lambda: window.job is None and mp.result is not None, seconds=25)
+        assert "[1st inf]" in mp.across_summary.text()
+        assert "aligned at 1st infusion" in mp.ctrl_equation_label.text()
+
+        saved_multi = load_infusion_multi_settings(settings_path)
+        assert saved_multi.control_align == "infusion"
     finally:
         window.close()
         wait_for(lambda: not window.isVisible())

@@ -8,7 +8,7 @@ from typing import Callable
 import numpy as np
 
 from .data import Recording, Sweep
-from .epochs import DFF_FORMULA, MAX_TRIAL_SAMPLES, evaluate_double_exp_offset, fit_double_exp_offset
+from .epochs import DFF_FORMULA, MAX_TRIAL_SAMPLES, evaluate_double_exp_offset, fit_double_exp_offset, smooth_trace
 from .infusions import CONDITIONS, InfusionSweep, ShamSweepCache, load_infusion_sweep
 from .pipeline import Preview
 from .processing import Processed, checkpoint
@@ -27,13 +27,22 @@ CONTROL_SCALING_MODES = (
     ("proportional", "Proportional (α·B)",
      "Scale the mouse's control bleaching curve proportionally through zero on the treatment sweep's pre-infusion baseline: F0(t) = α · B(t) (α > 0)"),
     ("affine", "Constrained affine (a·B + c)",
-     "Fit both scale and constant offset on the treatment sweep's pre-infusion baseline with physical non-negativity constraints: F0(t) = a · B(t) + c (a >= 0, asymptote >= 0)"),
+     "Fit both scale and constant offset on the treatment sweep's pre-infusion baseline with physical non-negativity constraints: F0(t) = a · B(t) + c (a >= 0, F0(t) > 0 across sweep)"),
 )
 CONTROL_SCALING_LABELS = {key: label for key, label, _ in CONTROL_SCALING_MODES}
 CONTROL_SCALING_DESCRIPTIONS = {key: desc for key, _, desc in CONTROL_SCALING_MODES}
+CONTROL_ALIGN_MODES = (
+    ("sweep", "WaveSurfer onset (t = 0)",
+     "Align the control bleaching curve B(t) to WaveSurfer recording start (t = 0) so photobleaching matches LED illumination time even when infusion delays differ; normalized traces still align to 1st infusion."),
+    ("infusion", "1st infusion onset",
+     "Align the control bleaching curve B(t) to each sweep's 1st infusion onset (t_rel = t - t_infusion)."),
+)
+CONTROL_ALIGN_LABELS = {key: label for key, label, _ in CONTROL_ALIGN_MODES}
+CONTROL_ALIGN_DESCRIPTIONS = {key: desc for key, _, desc in CONTROL_ALIGN_MODES}
 BASELINE_WINDOW_MODES = (
-    ("auto_pre_infusion", "Auto pre-infusion"),
-    ("manual", "Manual start / end"),
+    ("auto_pre_infusion", "Auto pre-infusion (0 → 1st inf)"),
+    ("before_infusion", "Before 1st infusion (rel)"),
+    ("manual", "Manual sweep time"),
 )
 BLEACH_SIGNALS = (
     ("dff", "ΔF/F₀ (%)"),
@@ -67,6 +76,8 @@ class InfusionBleachParameters:
     signal: str = "dff"
     time_axis: str = "sweep"
     smooth_s: float = 0.0
+    baseline_rel_start_s: float = -600.0
+    baseline_rel_end_s: float = 0.0
 
     def validate(self) -> None:
         if self.model not in BLEACH_MODEL_DESCRIPTIONS:
@@ -79,7 +90,10 @@ class InfusionBleachParameters:
             raise ValueError("Unknown infusion bleaching display signal.")
         if self.time_axis not in {key for key, _ in TIME_AXIS_MODES}:
             raise ValueError("Unknown time axis mode.")
-        if not np.all(np.isfinite([self.baseline_start_s, self.baseline_end_s, self.smooth_s])):
+        if not np.all(np.isfinite([
+            self.baseline_start_s, self.baseline_end_s,
+            self.baseline_rel_start_s, self.baseline_rel_end_s, self.smooth_s,
+        ])):
             raise ValueError("Infusion bleaching numeric parameters must be finite.")
         if not (0.0 <= self.baseline_start_s <= 86400.0):
             raise ValueError("Baseline start must be between 0 and 86400 seconds.")
@@ -87,6 +101,12 @@ class InfusionBleachParameters:
             raise ValueError("Baseline end must be between 0 and 86400 seconds.")
         if self.baseline_window == "manual" and self.baseline_start_s >= self.baseline_end_s:
             raise ValueError("Manual baseline end must be greater than baseline start.")
+        if not (-86400.0 <= self.baseline_rel_start_s < 0.0):
+            raise ValueError("Pre-infusion baseline start must be negative (between -86400 and 0 seconds before 1st infusion).")
+        if not (-86400.0 < self.baseline_rel_end_s <= 0.0):
+            raise ValueError("Pre-infusion baseline end must be between -86400 and 0 seconds relative to 1st infusion.")
+        if self.baseline_window == "before_infusion" and self.baseline_rel_start_s >= self.baseline_rel_end_s:
+            raise ValueError("Pre-infusion baseline end must be greater than baseline start (e.g., -600 s to 0 s).")
         if not (0.0 <= self.smooth_s <= 600.0):
             raise ValueError("Smoothing window must be between 0 and 600 seconds.")
 
@@ -102,31 +122,6 @@ def evaluate_bleach_curve(model: str, fit_params: dict[str, float],
     if model == "linear":
         return float(fit_params["intercept"]) + float(fit_params["slope_per_s"]) * (times - float(t0_s))
     return np.full(times.shape, float(fit_params["mean"]), dtype=float)
-
-
-def smooth_trace(values: np.ndarray, output_hz: float, smooth_s: float) -> np.ndarray | None:
-    """Zero-phase NaN-aware centered boxcar smoothing for display; returns None when disabled."""
-    if smooth_s <= 0.0:
-        return None
-    vals = np.asarray(values, dtype=float)
-    if not len(vals):
-        return vals.copy()
-    win = max(1, int(round(float(smooth_s) * float(output_hz)))) | 1
-    if win <= 1:
-        return vals.copy()
-    half = win // 2
-    finite = np.isfinite(vals)
-    safe = np.where(finite, vals, 0.0)
-    csum = np.concatenate(([0.0], np.cumsum(safe)))
-    ccnt = np.concatenate(([0], np.cumsum(finite.astype(np.int64))))
-    idx = np.arange(len(vals))
-    lo = np.maximum(0, idx - half)
-    hi = np.minimum(len(vals), idx + half + 1)
-    counts = ccnt[hi] - ccnt[lo]
-    out = np.full(len(vals), np.nan, dtype=float)
-    valid = (counts > 0) & finite
-    out[valid] = (csum[hi[valid]] - csum[lo[valid]]) / counts[valid]
-    return out
 
 
 def _fit_baseline_model(u: np.ndarray, y: np.ndarray, model: str, dt: float,
@@ -191,6 +186,7 @@ class InfusionBleachAnalysis:
     control_scale: float | None = None
     control_offset: float | None = None
     control_scaling: str = ""
+    control_align: str = ""
 
     @property
     def display_values(self) -> np.ndarray:
@@ -250,6 +246,7 @@ class InfusionBleachAnalysis:
             "control_scale": _json_float(self.control_scale),
             "control_offset": _json_float(self.control_offset),
             "control_scaling": self.control_scaling,
+            "control_align": self.control_align,
             "z_status": self.z_status,
             "baseline_dff_mean": _json_float(self.baseline_dff_mean),
             "baseline_dff_sd": _json_float(self.baseline_dff_sd),
@@ -269,11 +266,31 @@ def _resolve_baseline_window(
     if params.baseline_window == "auto_pre_infusion":
         if first_infusion_s is None:
             raise error_fn(
-                "No usable syringe rising edges detected. Switch Baseline to Manual start / end, "
+                "No usable syringe rising edges detected. Switch Baseline to Manual sweep time, "
                 "or check the syringe channel and pulse threshold."
             )
         fit_start_s = max(margin, params.baseline_start_s)
         fit_end_s = min(first_infusion_s, duration - margin)
+    elif params.baseline_window == "before_infusion":
+        if first_infusion_s is None:
+            raise error_fn(
+                "No usable syringe rising edges detected. Switch Baseline to Manual sweep time, "
+                "or check the syringe channel and pulse threshold."
+            )
+        raw_start = float(first_infusion_s) + float(params.baseline_rel_start_s)
+        raw_end = float(first_infusion_s) + float(params.baseline_rel_end_s)
+        if raw_end <= margin:
+            raise error_fn(
+                f"Pre-infusion baseline [{params.baseline_rel_start_s:g}, {params.baseline_rel_end_s:g}) s "
+                f"falls before valid sweep start (1st infusion at {first_infusion_s:.2f} s, filter edge {margin:g} s)."
+            )
+        fit_start_s = max(margin, raw_start)
+        fit_end_s = min(duration - margin, raw_end)
+        if fit_start_s > raw_start + 1e-9 or fit_end_s < raw_end - 1e-9:
+            extra_warnings.append(
+                f"Clamped pre-infusion baseline [{params.baseline_rel_start_s:g}, {params.baseline_rel_end_s:g}) s "
+                f"to available sweep range [{fit_start_s:.2f}, {fit_end_s:.2f}) s."
+            )
     else:
         if params.baseline_end_s > duration + 1e-9 or params.baseline_start_s >= duration:
             raise error_fn(f"Manual baseline must fall within the sweep duration (0 to {duration:.2f} s).")
@@ -318,6 +335,7 @@ def _finalize_bleach_analysis(
     control_scale: float | None = None,
     control_offset: float | None = None,
     control_scaling: str = "",
+    control_align: str = "",
 ) -> InfusionBleachAnalysis:
     margin = processed.edge_margin_s
     times, envelope = processed.time_s, processed.envelope
@@ -395,6 +413,7 @@ def _finalize_bleach_analysis(
         control_scale=control_scale,
         control_offset=control_offset,
         control_scaling=control_scaling,
+        control_align=control_align,
     )
 
 
@@ -410,6 +429,7 @@ def _fit_sweep_bleach(
     syringe_intervals: np.ndarray,
     raw_warnings: list[str],
     params: InfusionBleachParameters,
+    control_align: str = "sweep",
     cancel: Callable[[], bool] | None = None,
     progress: Callable[[str], None] = lambda _: None,
     condition_label: str = "",
@@ -506,6 +526,7 @@ def _fit_full_sweep_control_bleach(
     syringe_intervals: np.ndarray,
     raw_warnings: list[str],
     params: InfusionBleachParameters,
+    control_align: str = "sweep",
     cancel: Callable[[], bool] | None = None,
     progress: Callable[[str], None] = lambda _: None,
     condition_label: str = "",
@@ -586,16 +607,19 @@ def _fit_full_sweep_control_bleach(
         control_scale=1.0,
         control_offset=0.0,
         control_scaling="",
+        control_align=control_align,
     )
 
 
 def _fit_constrained_affine(
     b_base: np.ndarray,
     y_base: np.ndarray,
-    b_asymp: float,
+    b_min: float,
+    min_f0: float = 0.0,
 ) -> tuple[float, float, str | None]:
-    """Minimize ||y_base - (a*b_base + c)||^2 subject to a >= 0 and a*b_asymp + c >= 0."""
-    b_inf = max(0.0, float(b_asymp))
+    """Minimize ||y_base - (a*b_base + c)||^2 subject to a >= 0 and a*b_min + c >= min_f0."""
+    b_lo = max(0.0, float(b_min))
+    f_lo = max(0.0, float(min_f0))
     mean_b = float(np.mean(b_base))
     mean_y = float(np.mean(y_base))
     db = b_base - mean_b
@@ -604,23 +628,23 @@ def _fit_constrained_affine(
     if var_b > 1e-18:
         a_ols = float(np.dot(db, y_base - mean_y) / var_b)
         c_ols = float(mean_y - a_ols * mean_b)
-        if np.isfinite(a_ols) and np.isfinite(c_ols) and a_ols >= 0.0 and (a_ols * b_inf + c_ols) >= 0.0:
+        if np.isfinite(a_ols) and np.isfinite(c_ols) and a_ols >= 0.0 and (a_ols * b_lo + c_ols) >= f_lo:
             return a_ols, c_ols, None
 
-    # Active-set boundary candidates on {a >= 0, a*b_inf + c >= 0}
-    c_slope = max(0.0, mean_y)
+    # Active-set boundary candidates on {a >= 0, a*b_lo + c >= f_lo}
+    c_slope = max(f_lo, mean_y)
     sse_slope = float(np.sum((y_base - c_slope) ** 2))
     best = (0.0, c_slope, "slope", sse_slope)
 
-    d = b_base - b_inf
+    d = b_base - b_lo
     dd = float(np.dot(d, d))
     if dd > 1e-18:
-        a_asymp = max(0.0, float(np.dot(y_base, d) / dd))
-        if a_asymp > 0.0:
-            c_asymp = -a_asymp * b_inf
-            sse_asymp = float(np.sum((y_base - (a_asymp * b_base + c_asymp)) ** 2))
-            if sse_asymp < best[3]:
-                best = (a_asymp, c_asymp, "asymptote", sse_asymp)
+        a_floor = max(0.0, float(np.dot(y_base - f_lo, d) / dd))
+        if a_floor > 0.0:
+            c_floor = f_lo - a_floor * b_lo
+            sse_floor = float(np.sum((y_base - (a_floor * b_base + c_floor)) ** 2))
+            if sse_floor < best[3]:
+                best = (a_floor, c_floor, "floor", sse_floor)
 
     return float(best[0]), float(best[1]), best[2]
 
@@ -640,6 +664,7 @@ def _apply_control_bleach_to_sweep(
     control_analyses: list[InfusionBleachAnalysis],
     control_label: str,
     control_scaling: str = "proportional",
+    control_align: str = "sweep",
     cancel: Callable[[], bool] | None = None,
     progress: Callable[[str], None] = lambda _: None,
     condition_label: str = "",
@@ -651,6 +676,8 @@ def _apply_control_bleach_to_sweep(
     checkpoint(cancel)
     if control_scaling not in CONTROL_SCALING_LABELS:
         raise _error(f"Unknown control scaling mode: {control_scaling}")
+    if control_align not in CONTROL_ALIGN_LABELS:
+        raise _error(f"Unknown control alignment mode: {control_align}")
     if not control_analyses:
         raise _error("No valid control sweep available for this mouse.")
     eff_params = replace(params, model="exp2_offset")
@@ -667,6 +694,11 @@ def _apply_control_bleach_to_sweep(
         duration, margin, first_infusion_s, eff_params, _error
     )
     warnings.extend(win_warnings)
+    if eff_params.baseline_window == "manual" and base_end > first_infusion_s + 1e-6:
+        warnings.append(
+            f"Note: manual baseline end ({base_end:.1f} s) extends past 1st infusion onset ({first_infusion_s:.1f} s); "
+            "verify the baseline excludes post-infusion response."
+        )
     a, b = np.searchsorted(times, [base_start, base_end])
     fit_samples = int(b - a)
     if fit_samples < 2:
@@ -682,31 +714,41 @@ def _apply_control_bleach_to_sweep(
     rel_t = times - first_infusion_s
     interior_mask = (times >= margin) & (times <= duration - margin)
     norm_curves: list[np.ndarray] = []
-    f_at_0_list: list[float] = []
-    b_asymp_list: list[float] = []
+    f_at_ref_list: list[float] = []
     extrap_noted = False
+    sweep_ref_t = max(float(ctrl.fit_start_s) for ctrl in control_analyses)
     for ctrl in control_analyses:
         checkpoint(cancel)
-        if ctrl.first_infusion_s is None:
-            raise _error("Control sweep has no usable infusion onset.")
-        t_ctrl = rel_t + ctrl.first_infusion_s
+        if control_align == "sweep":
+            t_ctrl = times
+            ref_t = sweep_ref_t
+        else:
+            if ctrl.first_infusion_s is None:
+                raise _error("Control sweep has no usable infusion onset.")
+            t_ctrl = rel_t + ctrl.first_infusion_s
+            ref_t = ctrl.first_infusion_s
         f_ctrl = evaluate_double_exp_offset(ctrl.fit_params, t_ctrl, ctrl.fit_start_s)
-        f_at_0 = float(
-            evaluate_double_exp_offset(ctrl.fit_params, np.array([ctrl.first_infusion_s]), ctrl.fit_start_s)[0]
+        f_at_ref = float(
+            evaluate_double_exp_offset(ctrl.fit_params, np.array([ref_t]), ctrl.fit_start_s)[0]
         )
-        if not np.isfinite(f_at_0) or f_at_0 <= 1e-12:
-            raise _error("Control bleaching curve is non-positive at infusion onset.")
-        norm_curves.append(f_ctrl / f_at_0)
-        f_at_0_list.append(f_at_0)
-        b_asymp_list.append(max(0.0, float(ctrl.fit_params.get("C", 0.0))) / f_at_0)
+        if not np.isfinite(f_at_ref) or f_at_ref <= 1e-12:
+            raise _error("Control bleaching curve is non-positive at the reference time.")
+        norm_curves.append(f_ctrl / f_at_ref)
+        f_at_ref_list.append(f_at_ref)
         if not extrap_noted and np.any(interior_mask):
             c_min = float(np.nanmin(t_ctrl[interior_mask]))
             c_max = float(np.nanmax(t_ctrl[interior_mask]))
             if c_min < ctrl.fit_start_s - 1.0 or c_max > ctrl.fit_end_s + 1.0:
-                warnings.append(
-                    "Note: treatment infusion-aligned span extends slightly outside control sweep bounds; "
-                    "control double-exp curve was evaluated smoothly across the full span."
-                )
+                if control_align == "sweep":
+                    warnings.append(
+                        "Note: treatment sweep span extends slightly outside control sweep bounds; "
+                        "control double-exp curve was evaluated smoothly across the full span."
+                    )
+                else:
+                    warnings.append(
+                        "Note: treatment infusion-aligned span extends slightly outside control sweep bounds; "
+                        "control double-exp curve was evaluated smoothly across the full span."
+                    )
                 extrap_noted = True
 
     b_curve = np.mean(np.vstack(norm_curves), axis=0)
@@ -715,17 +757,18 @@ def _apply_control_bleach_to_sweep(
         raise _error("Control bleaching curve is invalid over this sweep's pre-infusion baseline.")
 
     if control_scaling == "affine":
-        b_asymp = float(np.mean(b_asymp_list))
-        alpha, offset_c, clamped = _fit_constrained_affine(b_base, y_base, b_asymp)
+        b_min = float(np.nanmin(b_curve)) if np.any(np.isfinite(b_curve)) else float(np.min(b_base))
+        min_f0 = max(1e-9, 2.0 * epsilon)
+        alpha, offset_c, clamped = _fit_constrained_affine(b_base, y_base, b_min, min_f0=min_f0)
         if not np.isfinite(alpha) or not np.isfinite(offset_c):
             raise _error("Failed to determine constrained affine control fit from baseline.")
         if clamped == "slope":
             warnings.append(
                 "Note: constrained affine fit clamped slope a=0 (non-decreasing pre-infusion baseline; using constant baseline mean)."
             )
-        elif clamped == "asymptote":
+        elif clamped == "floor":
             warnings.append(
-                "Note: constrained affine fit clamped asymptote C=0 to keep predicted baseline non-negative."
+                "Note: constrained affine fit clamped the sweep-end F₀ floor to keep predicted baseline strictly positive across the recording."
             )
         predicted_f0 = alpha * b_curve + offset_c
     else:
@@ -747,12 +790,12 @@ def _apply_control_bleach_to_sweep(
 
     if len(control_analyses) == 1:
         ctrl = control_analyses[0]
-        raw_scale = float(alpha / f_at_0_list[0])
+        raw_scale = float(alpha / f_at_ref_list[0])
         scaled_params = {
             **ctrl.fit_params,
             "A1": float(ctrl.fit_params["A1"] * raw_scale),
             "A2": float(ctrl.fit_params["A2"] * raw_scale),
-            "C": float(max(0.0, ctrl.fit_params["C"] * raw_scale + offset_c)),
+            "C": float(ctrl.fit_params["C"] * raw_scale + offset_c),
         }
         ctrl_source = f"{control_label} (1 sweep)"
         ctrl_scale = raw_scale
@@ -788,6 +831,7 @@ def _apply_control_bleach_to_sweep(
         control_scale=ctrl_scale,
         control_offset=float(offset_c),
         control_scaling=control_scaling,
+        control_align=control_align,
     )
 
 
@@ -820,6 +864,7 @@ class ControlFitDiagnostic:
     control_equation: str
     prop_equation: str
     affine_equation: str
+    control_align: str = "sweep"
 
 
 def format_double_exp_equation(
@@ -861,6 +906,7 @@ def compute_control_fit_diagnostic(
     control_analyses: list[InfusionBleachAnalysis],
     *,
     control_label: str = "Control",
+    control_align: str = "",
     max_scatter_points: int = 300,
 ) -> ControlFitDiagnostic:
     """Compute exact Step-3 pre-infusion scatter and Proportional vs. Constrained Affine fits for one treatment sweep."""
@@ -868,6 +914,9 @@ def compute_control_fit_diagnostic(
         raise ValueError("No valid control sweep available for this mouse.")
     if treatment.first_infusion_s is None:
         raise ValueError("Treatment sweep has no usable infusion onset.")
+    align = control_align or treatment.control_align or "sweep"
+    if align not in CONTROL_ALIGN_LABELS:
+        raise ValueError(f"Unknown control alignment mode: {align}")
 
     times = treatment.time_s
     envelope = treatment.envelope
@@ -877,27 +926,34 @@ def compute_control_fit_diagnostic(
         raise ValueError("Baseline window has fewer than 2 samples.")
 
     norm_curves: list[np.ndarray] = []
-    f_at_0_list: list[float] = []
-    b_asymp_list: list[float] = []
+    f_at_ref_list: list[float] = []
+    sweep_ref_t = max(float(ctrl.fit_start_s) for ctrl in control_analyses)
     for ctrl in control_analyses:
-        if ctrl.first_infusion_s is None or not ctrl.fit_params:
+        if not ctrl.fit_params:
             raise ValueError("Control sweep is missing full-sweep double-exponential fit parameters.")
-        t_ctrl = rel_t + ctrl.first_infusion_s
+        if align == "sweep":
+            t_ctrl = times
+            ref_t = sweep_ref_t
+        else:
+            if ctrl.first_infusion_s is None:
+                raise ValueError("Control sweep is missing usable infusion onset.")
+            t_ctrl = rel_t + ctrl.first_infusion_s
+            ref_t = ctrl.first_infusion_s
         f_ctrl = evaluate_double_exp_offset(ctrl.fit_params, t_ctrl, ctrl.fit_start_s)
-        f_at_0 = float(
-            evaluate_double_exp_offset(ctrl.fit_params, np.array([ctrl.first_infusion_s]), ctrl.fit_start_s)[0]
+        f_at_ref = float(
+            evaluate_double_exp_offset(ctrl.fit_params, np.array([ref_t]), ctrl.fit_start_s)[0]
         )
-        if not np.isfinite(f_at_0) or f_at_0 <= 1e-12:
-            raise ValueError("Control bleaching curve is non-positive at infusion onset.")
-        norm_curves.append(f_ctrl / f_at_0)
-        f_at_0_list.append(f_at_0)
-        b_asymp_list.append(max(0.0, float(ctrl.fit_params.get("C", 0.0))) / f_at_0)
+        if not np.isfinite(f_at_ref) or f_at_ref <= 1e-12:
+            raise ValueError("Control bleaching curve is non-positive at the reference time.")
+        norm_curves.append(f_ctrl / f_at_ref)
+        f_at_ref_list.append(f_at_ref)
 
     b_curve = np.mean(np.vstack(norm_curves), axis=0)
     b_base = b_curve[a:b]
     y_base = envelope[a:b]
     t_base = rel_t[a:b]
     ss_tot = float(np.sum((y_base - float(np.mean(y_base))) ** 2))
+    epsilon = max(1e-12, float(np.median(np.abs(y_base))) * 1e-6)
 
     # Exact proportional fit on all native baseline samples
     denom = float(np.dot(b_base, b_base))
@@ -909,8 +965,9 @@ def compute_control_fit_diagnostic(
     prop_r2 = float(1.0 - sse_prop / ss_tot) if ss_tot > 1e-24 else np.nan
 
     # Exact constrained affine fit on all native baseline samples
-    b_asymp = float(np.mean(b_asymp_list))
-    alpha_aff, offset_aff, aff_clamped = _fit_constrained_affine(b_base, y_base, b_asymp)
+    b_min = float(np.nanmin(b_curve)) if np.any(np.isfinite(b_curve)) else float(np.min(b_base))
+    min_f0 = max(1e-9, 2.0 * epsilon)
+    alpha_aff, offset_aff, aff_clamped = _fit_constrained_affine(b_base, y_base, b_min, min_f0=min_f0)
     f0_affine = alpha_aff * b_curve + offset_aff
     res_aff = y_base - f0_affine[a:b]
     sse_aff = float(np.dot(res_aff, res_aff))
@@ -920,7 +977,7 @@ def compute_control_fit_diagnostic(
     units = treatment.fp_units
     if len(control_analyses) == 1:
         ctrl = control_analyses[0]
-        x_scale = f_at_0_list[0]
+        x_scale = f_at_ref_list[0]
         x_curve = b_curve * x_scale
         prop_scale = float(alpha_prop / x_scale)
         aff_scale = float(alpha_aff / x_scale)
@@ -932,10 +989,11 @@ def compute_control_fit_diagnostic(
         x_curve = b_curve
         prop_scale = float(alpha_prop)
         aff_scale = float(alpha_aff)
-        x_label = f"Normalized {control_label} curve B(t) (B=1 at infusion)"
+        ref_desc = f"t={sweep_ref_t:g} s" if align == "sweep" else "infusion"
+        x_label = f"Normalized {control_label} curve B(t) (B=1 at {ref_desc})"
         ctrl_eq = (
             f"B(t) = mean of {len(control_analyses)} normalized {control_label} "
-            f"full-sweep double-exp curves (B = 1 at t_inf)"
+            f"full-sweep double-exp curves (B = 1 at {ref_desc})"
         )
 
     x_base = x_curve[a:b]
@@ -964,7 +1022,7 @@ def compute_control_fit_diagnostic(
     sign_c = "+" if offset_aff >= 0.0 else "−"
     clamp_note = (
         " [clamped a=0]" if aff_clamped == "slope"
-        else " [clamped C=0]" if aff_clamped == "asymptote"
+        else " [clamped F₀>0]" if aff_clamped == "floor"
         else ""
     )
     prop_eq = (
@@ -1003,6 +1061,7 @@ def compute_control_fit_diagnostic(
         control_equation=ctrl_eq,
         prop_equation=prop_eq,
         affine_equation=aff_eq,
+        control_align=align,
     )
 
 
@@ -1047,6 +1106,8 @@ class InfusionBleachComparisonParameters:
     time_axis: str = "infusion"
     smooth_s: float = 0.0
     show_difference: bool = False
+    baseline_rel_start_s: float = -600.0
+    baseline_rel_end_s: float = 0.0
 
     def to_bleach_params(self) -> InfusionBleachParameters:
         return InfusionBleachParameters(
@@ -1058,6 +1119,8 @@ class InfusionBleachComparisonParameters:
             signal=self.signal,
             time_axis=self.time_axis,
             smooth_s=self.smooth_s,
+            baseline_rel_start_s=self.baseline_rel_start_s,
+            baseline_rel_end_s=self.baseline_rel_end_s,
         )
 
     def validate(self) -> None:

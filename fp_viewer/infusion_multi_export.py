@@ -61,7 +61,8 @@ def _write_entry_diagnostics_csv(path: Path, result: MultiInfusionResult) -> Non
     header = [
         "entry_id", "mouse", "drug", "enabled", "file", "sweep", "status",
         "fp_channel", "fp_units", "first_infusion_s", "fit_start_s", "fit_end_s",
-        "fit_rmse", "fit_r2", "control_detrended", "control_source", "control_scaling", "control_scale", "control_offset",
+        "fit_rmse", "fit_r2", "control_detrended", "control_source", "control_scaling", "control_align",
+        "control_scale", "control_offset",
         "A1", "tau1_s", "A2", "tau2_s", "C",
         "intercept", "slope_per_s", "mean", "n_events",
         *(("ttl_pulse_rate_hz", "ttl_dark_mean", "ttl_dark_cycle_sd", "ttl_dark_sample_sd") if is_ttl else ()),
@@ -101,6 +102,7 @@ def _write_entry_diagnostics_csv(path: Path, result: MultiInfusionResult) -> Non
                 int(b.control_detrended) if b is not None else "",
                 b.control_source if b is not None else "",
                 b.control_scaling if b is not None else "",
+                b.control_align if b is not None else "",
                 f"{b.control_scale:.10g}" if (b is not None and b.control_scale is not None and np.isfinite(b.control_scale)) else "",
                 f"{b.control_offset:.10g}" if (b is not None and b.control_offset is not None and np.isfinite(b.control_offset)) else "",
                 fp.get("A1", ""),
@@ -273,15 +275,21 @@ def _plot_across_mice_png(path: Path, result: MultiInfusionResult) -> None:
         _set_ylims(ax, arrays)
 
     ctrl_suffix = ", constrained affine" if p.control_scaling == "affine" else ""
+    align_suffix = ", t=0 align" if p.control_align == "sweep" else ", 1st-inf align"
     model_text = (
-        f"Control double-exp ({p.reference_drug}{ctrl_suffix})"
+        f"Control double-exp ({p.reference_drug}{ctrl_suffix}{align_suffix})"
         if (p.analysis_mode == "bleach" and p.detrend_with_control)
         else BLEACH_MODEL_LABELS[p.model]
+    )
+    dark_suffix = (
+        f" · Dark env {result.dark_baseline.short_summary()}"
+        if result.dark_baseline is not None
+        else ""
     )
     _draw_panel(
         axes[0],
         result.drug_summaries,
-        f"Across-Mice Drug Comparison · {p.fp_color.capitalize()} FP · {model_text}",
+        f"Across-Mice Drug Comparison · {p.fp_color.capitalize()} FP · {model_text}{dark_suffix}",
     )
     if has_sub:
         _draw_panel(
@@ -337,8 +345,9 @@ def _plot_within_mice_png(path: Path, result: MultiInfusionResult) -> None:
         _set_ylims(ax, arrays)
     axes[-1].set_xlabel("Time from infusion onset (s)")
     ctrl_suffix = ", constrained affine" if p.control_scaling == "affine" else ""
+    align_suffix = ", t=0 align" if p.control_align == "sweep" else ", 1st-inf align"
     model_text = (
-        f"Control double-exp ({p.reference_drug}{ctrl_suffix})"
+        f"Control double-exp ({p.reference_drug}{ctrl_suffix}{align_suffix})"
         if (p.analysis_mode == "bleach" and p.detrend_with_control)
         else BLEACH_MODEL_LABELS[p.model]
     )

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .gonogo import GoNoGoParameters
 from .gonogo_multi import MultiGoNoGoParameters
-from .infusions import InfusionParameters
+from .infusions import InfusionParameters, SweepMultiInfusionParameters
 from .infusion_bleach import InfusionBleachComparisonParameters, InfusionBleachParameters
 from .infusion_multi import MultiInfusionParameters
 from .licks import LickParameters
@@ -84,6 +84,21 @@ def load_infusion_settings(path: Path | None = None) -> InfusionParameters:
         return params
     except (OSError, ValueError, TypeError, AttributeError):
         return InfusionParameters()
+
+
+def load_multi_infusion_settings(path: Path | None = None) -> SweepMultiInfusionParameters:
+    path = path or PROJECT_ROOT / "settings.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        known = {f.name for f in fields(SweepMultiInfusionParameters)}
+        saved = {k: v for k, v in value.get("multi_infusion_analysis", {}).items() if k in known}
+        if saved.get("baseline_mode") in _LEGACY_INFUSION_MODELS:
+            saved["baseline_mode"] = "exp2_offset"
+        params = SweepMultiInfusionParameters(**saved)
+        params.validate()
+        return params
+    except (OSError, ValueError, TypeError, AttributeError):
+        return SweepMultiInfusionParameters()
 
 
 def load_infusion_bleach_settings(path: Path | None = None) -> InfusionBleachParameters:
@@ -198,7 +213,8 @@ def save_settings(params: Parameters, root: Path, path: Path | None = None,
                   infusion_bleach_comparison: InfusionBleachComparisonParameters | None = None,
                   infusion_multi: MultiInfusionParameters | None = None,
                   gonogo: GoNoGoParameters | None = None,
-                  gonogo_multi: MultiGoNoGoParameters | None = None) -> None:
+                  gonogo_multi: MultiGoNoGoParameters | None = None,
+                  multi_infusion: SweepMultiInfusionParameters | None = None) -> None:
     path = path or PROJECT_ROOT / "settings.json"
     temporary = path.with_suffix(".tmp")
     try:
@@ -232,6 +248,8 @@ def save_settings(params: Parameters, root: Path, path: Path | None = None,
         value["gonogo_analysis"] = asdict(gonogo)
     if gonogo_multi is not None:
         value["gonogo_multi"] = asdict(gonogo_multi)
+    if multi_infusion is not None:
+        value["multi_infusion_analysis"] = asdict(multi_infusion)
     temporary.write_text(json.dumps(value, indent=2), encoding="utf-8")
     os.replace(temporary, path)
 

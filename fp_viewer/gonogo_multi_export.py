@@ -201,8 +201,13 @@ def _plot_across_mice_png(path: Path, result: MultiGoNoGoResult) -> None:
     if sub_axes:
         _set_ylims(sub_axes[0], arrays_ov)
 
+    dark_suffix = (
+        f" · Dark env {result.dark_baseline.short_summary()}"
+        if result.dark_baseline is not None
+        else ""
+    )
     figure.suptitle(
-        f"Go/NoGo Multi-Mouse Comparison · {p.fp_color.capitalize()} FP ({metric_label}) · "
+        f"Go/NoGo Multi-Mouse Comparison · {p.fp_color.capitalize()} FP ({metric_label}){dark_suffix} · "
         f"Trials: tone · Reward: Harp TTL + piezo ≥ {p.lick_threshold_v:g} V · Random: 1st lick post-manual",
         fontsize=10.5,
     )

@@ -1,11 +1,16 @@
 """Analyze drug and sham infusions on their independent WaveSurfer clocks."""
+from __future__ import annotations
+
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 
 import numpy as np
 
 from .data import Recording, Sweep, read_infusion_channels, read_infusion_ttl_channels
 from .epochs import (
     BASELINE_METHOD,
+    DFF_FORMULA,
+    SWEEP_BLEACH_EVENT_METHOD,
     Average,
     average,
     epoch_grid,
@@ -13,9 +18,19 @@ from .epochs import (
     evaluate_f0,
     fit_double_exp_offset,
     fit_epoch,
+    smooth_trace,
+    zscore,
 )
-from .pipeline import Preview
-from .processing import Parameters, Processed, checkpoint, demodulate, extract_interleaved_ttl, uses_ao_schedule
+from .pipeline import Preview, dark_baseline_cache_key, resolve_dark_baseline
+from .processing import (
+    Parameters,
+    Processed,
+    apply_dark_baseline,
+    checkpoint,
+    demodulate,
+    extract_interleaved_ttl,
+    uses_ao_schedule,
+)
 
 CONDITIONS = (("drug", "Drug", "#ad4057"), ("sham", "Sham", "#1c7585"))
 INFUSION_BASELINE_MODES = (
@@ -243,8 +258,17 @@ def load_infusion_sweep(recording: Recording, sweep: Sweep, processing: Paramete
             cancel=cancel, progress=progress,
         )
         del values, ttl, other_ttl
+        if processing.dark_baseline_enabled:
+            dark_info = resolve_dark_baseline(
+                processing, fp_color, expected_units=recording.units[position - 1],
+                cancel=cancel, progress=progress,
+            )
+            if dark_info is not None:
+                fp = apply_dark_baseline(fp, dark_info)
         if fp.ttl_info and fp.ttl_info.warnings:
             warnings = [*warnings, *fp.ttl_info.warnings]
+        if fp.dark_baseline and fp.dark_baseline.warnings:
+            warnings = [*warnings, *fp.dark_baseline.warnings]
         return InfusionSweep(recording, sweep, fp, intervals, position, syringe, warnings)
 
     sweep_params = replace(
@@ -261,6 +285,15 @@ def load_infusion_sweep(recording: Recording, sweep: Sweep, processing: Paramete
     )
     fp = demodulate(values, recording.fs, sweep_params, cancel, progress)
     del values
+    if processing.dark_baseline_enabled:
+        dark_info = resolve_dark_baseline(
+            processing, fp_color, expected_units=recording.units[position - 1],
+            cancel=cancel, progress=progress,
+        )
+        if dark_info is not None:
+            fp = apply_dark_baseline(fp, dark_info)
+    if fp.dark_baseline and fp.dark_baseline.warnings:
+        warnings = [*warnings, *fp.dark_baseline.warnings]
     return InfusionSweep(recording, sweep, fp, intervals, position, syringe, warnings)
 
 
@@ -311,6 +344,7 @@ class ShamSweepCache:
             position,
             processing.processing_mode,
             ttl_key,
+            dark_baseline_cache_key(processing),
             processing.syringe_channel,
             processing.pulse_threshold_v,
         )
@@ -397,3 +431,288 @@ def analyze_infusions(source, params, relative, cancel=None):
     elif not numbers:
         warnings.append("No eligible epochs. Inspect event exclusions and the selected windows.")
     return InfusionCondition(source, average(numbers, traces, len(relative)), events, " ".join(warnings))
+
+
+SWEEP_MULTI_INFUSION_PALETTE = (
+    "#2876b7",
+    "#d17a20",
+    "#2e8b57",
+    "#6b4c9a",
+    "#ad4057",
+    "#a65628",
+    "#c7529b",
+    "#4c5c68",
+)
+
+
+@dataclass(frozen=True)
+class SweepMultiInfusionParameters:
+    pre_s: float = 60.0
+    post_s: float = 600.0
+    fp_color: str = "red"
+    signal: str = "dff"
+    baseline_mode: str = "mean"
+    allow_overlap: bool = True
+    smooth_s: float = 0.0
+    show_individual: bool = True
+    trace_display: str = "smoothed"
+
+    def validate(self) -> None:
+        if not np.all(np.isfinite([self.pre_s, self.post_s, self.smooth_s])):
+            raise ValueError("Multiple infusion numeric parameters must be finite.")
+        if not all(0.01 <= value <= 7200.0 for value in (self.pre_s, self.post_s)):
+            raise ValueError("Multiple infusion windows must be between 0.01 and 7200 seconds.")
+        if not (0.0 <= self.smooth_s <= 600.0):
+            raise ValueError("Multiple infusion smoothing window must be between 0 and 600 seconds.")
+        if self.fp_color not in ("red", "green"):
+            raise ValueError("Unknown infusion FP color.")
+        if self.signal not in ("dff", "z"):
+            raise ValueError("Unknown multiple infusion display signal.")
+        if self.baseline_mode not in INFUSION_BASELINE_DESCRIPTIONS:
+            raise ValueError("Unknown infusion baseline mode.")
+        if self.trace_display not in ("smoothed", "raw", "both"):
+            raise ValueError("Unknown trace display mode.")
+
+
+@dataclass
+class SweepMultiInfusionAnalysis:
+    params: SweepMultiInfusionParameters
+    source_h5: Path
+    sweep_name: str
+    fp_channel: int
+    fp_units: str
+    syringe_channel: int
+    duration_s: float
+    output_hz: float
+    edge_margin_s: float
+    time_s: np.ndarray
+    dff: Average
+    z: Average | None
+    smoothed_dff: Average | None
+    smoothed_z: Average | None
+    events: list[dict]
+    aligned_fp: Processed
+    effective_baseline_mode: str
+    sweep_bleach_detrend: bool
+    baseline_method: str
+    message: str
+
+    @property
+    def display(self) -> Average:
+        return self.z if self.z is not None else self.dff
+
+    @property
+    def smoothed_display(self) -> Average | None:
+        return self.smoothed_z if self.z is not None else self.smoothed_dff
+
+    def inspection(self, row: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        onset = float(row["onset_s"])
+        low, high = onset - self.params.pre_s, onset + self.params.post_s
+        times_all = self.aligned_fp.time_s
+        a = int(np.searchsorted(times_all, low))
+        b = int(np.searchsorted(times_all, high, side="right"))
+        times = times_all[a:b] - onset
+        f0 = evaluate_infusion_f0(row, times, self.effective_baseline_mode)
+        return times, self.aligned_fp.envelope[a:b], f0
+
+    def metadata(self) -> dict:
+        return {
+            "parameters": asdict(self.params),
+            "baseline_method": self.baseline_method,
+            "effective_baseline_mode": self.effective_baseline_mode,
+            "sweep_bleach_detrend": bool(self.sweep_bleach_detrend),
+            "event_source": "Native WaveSurfer syringe-channel rising edges",
+            "overlap_policy": (
+                "Overlapping between pre-infusion baseline and post-infusion recording periods is allowed"
+                if self.params.allow_overlap
+                else "Epochs overlapping previous infusion recording or reaching the next infusion onset are excluded"
+            ),
+            "dff_formula": DFF_FORMULA,
+            "zscore": "Optional; each corrected infusion uses its own pre-infusion baseline mean and sample SD (ddof=1) before averaging",
+            "sem": "Sample SD across included infusions divided by sqrt(n); unavailable for n < 2",
+            "source_h5": str(self.source_h5),
+            "sweep": self.sweep_name,
+            "fp_channel": int(self.fp_channel),
+            "fp_units": self.fp_units,
+            "syringe_channel": int(self.syringe_channel),
+            "actual_output_rate_hz": _json_float(self.output_hz),
+            "duration_s": _json_float(self.duration_s),
+            "edge_margin_s": _json_float(self.edge_margin_s),
+            "included_dff_events": list(self.dff.numbers),
+            "included_z_events": list(self.z.numbers) if self.z is not None else None,
+            "message": self.message,
+            "events": self.events,
+        }
+
+
+def _smooth_average(avg: Average, output_hz: float, smooth_s: float, cancel=None) -> Average | None:
+    if smooth_s <= 0.0:
+        return None
+    smoothed_trials = []
+    for trace in avg.trials:
+        checkpoint(cancel)
+        sm = smooth_trace(trace, output_hz, smooth_s)
+        smoothed_trials.append(sm if sm is not None else trace.copy())
+    return average(list(avg.numbers), smoothed_trials, len(avg.mean))
+
+
+def analyze_sweep_multi_infusions(
+    preview: Preview,
+    params: SweepMultiInfusionParameters,
+    cancel=None,
+    progress=lambda _: None,
+) -> SweepMultiInfusionAnalysis:
+    """Align all syringe-pump infusions in a single Recording Preview sweep."""
+    params.validate()
+    checkpoint(cancel)
+    raw, processing = preview.raw, preview.params
+    green = params.fp_color == "green"
+    fp = preview.green_processed if green else preview.processed
+    if fp is None:
+        color_label = "Green FP" if green else "Red FP"
+        raise ValueError(
+            f"Enable {color_label} and Load / Apply parameters before analyzing {params.fp_color} multiple infusions."
+        )
+
+    if fp.sweep_bleach is not None:
+        aligned_fp = replace(fp, envelope=fp.sweep_bleach.detrended_envelope)
+        eff_mode = "mean"
+        baseline_desc = SWEEP_BLEACH_EVENT_METHOD
+        used_bleach = True
+    else:
+        aligned_fp = fp
+        eff_mode = params.baseline_mode
+        baseline_desc = INFUSION_BASELINE_DESCRIPTIONS[params.baseline_mode]
+        used_bleach = False
+
+    position = processing.green_channel if green else processing.fp_channel
+    syringe = processing.syringe_channel
+    intervals = raw.syringe_intervals
+    relative = epoch_grid(
+        params.pre_s,
+        params.post_s,
+        aligned_fp.output_hz,
+        max(1, len(intervals) * (2 if params.signal == "z" else 1)),
+        "Multiple infusion",
+    )
+
+    events: list[dict] = []
+    dff_nums: list[int] = []
+    dff_traces: list[np.ndarray] = []
+    z_nums: list[int] = []
+    z_traces: list[np.ndarray] = []
+    post_mask = relative >= 0.0
+
+    for index, (onset, fall) in enumerate(intervals):
+        checkpoint(cancel)
+        progress(f"Analyzing infusion {index + 1} / {len(intervals)}…")
+        onset_f = float(onset)
+        fall_f = float(fall)
+        overlaps_prev = bool(
+            index > 0
+            and intervals[index - 1, 0] > 0.0
+            and (onset_f - params.pre_s) <= max(float(intervals[index - 1, 1]), float(intervals[index - 1, 0]) + params.post_s) + 1e-9
+        )
+        overlaps_next_base = bool(
+            index + 1 < len(intervals)
+            and (onset_f + params.post_s) >= (float(intervals[index + 1, 0]) - params.pre_s) - 1e-9
+        )
+        contains_next = bool(
+            index + 1 < len(intervals)
+            and (onset_f + params.post_s) >= float(intervals[index + 1, 0]) - 1e-9
+        )
+        row: dict = {
+            "event": index + 1,
+            "onset_s": onset_f,
+            "pulse_end_s": fall_f,
+            "pulse_duration_s": float(max(0.0, fall_f - onset_f)),
+            "overlaps_prev_recording": overlaps_prev,
+            "overlaps_next_baseline": overlaps_next_base,
+            "contains_next_onset": contains_next,
+        }
+        events.append(row)
+
+        if onset_f <= 0.0:
+            row["fp_status"] = "no_measured_rise"
+            continue
+        if not params.allow_overlap:
+            if overlaps_prev:
+                row["fp_status"] = "baseline_overlaps_previous_response"
+                continue
+            if contains_next:
+                row["fp_status"] = "response_reaches_next_infusion"
+                continue
+
+        corrected = fit_infusion_epoch(
+            aligned_fp,
+            relative,
+            onset_f,
+            params.pre_s,
+            params.post_s,
+            raw.duration,
+            row,
+            eff_mode,
+            cancel=cancel,
+        )
+        if corrected is None:
+            continue
+        dff_nums.append(index + 1)
+        dff_traces.append(corrected)
+        if np.any(post_mask):
+            row["post_mean_dff"] = _json_float(np.mean(corrected[post_mask]))
+            row["post_peak_dff"] = _json_float(np.max(corrected[post_mask]))
+        if params.signal == "z":
+            normalized = zscore(corrected, relative, row)
+            if normalized is not None:
+                z_nums.append(index + 1)
+                z_traces.append(normalized)
+                if np.any(post_mask):
+                    row["post_mean_z"] = _json_float(np.mean(normalized[post_mask]))
+                    row["post_peak_z"] = _json_float(np.max(normalized[post_mask]))
+
+    dff_avg = average(dff_nums, dff_traces, len(relative))
+    z_avg = average(z_nums, z_traces, len(relative)) if params.signal == "z" else None
+    sm_dff = _smooth_average(dff_avg, aligned_fp.output_hz, params.smooth_s, cancel=cancel)
+    sm_z = _smooth_average(z_avg, aligned_fp.output_hz, params.smooth_s, cancel=cancel) if z_avg is not None else None
+
+    warnings = [w for w in raw.warnings if "syringe" in w.casefold()]
+    usable_rises = int(np.count_nonzero(intervals[:, 0] > 0.0)) if len(intervals) else 0
+    display_avg = z_avg if z_avg is not None else dff_avg
+    overlap_included = sum(
+        1 for ev in events
+        if ev["event"] in display_avg.numbers
+        and (ev["overlaps_prev_recording"] or ev["overlaps_next_baseline"] or ev["contains_next_onset"])
+    )
+    if usable_rises == 0:
+        warnings.append(
+            f"No usable syringe rising edges. Check channel {syringe}, pulse threshold, and sweep."
+        )
+    elif not display_avg.numbers:
+        warnings.append("No eligible infusion epochs. Inspect event exclusions and the selected baseline/recording windows.")
+    elif params.allow_overlap and overlap_included:
+        warnings.append(
+            f"Overlap between baseline and recording allowed ({overlap_included} overlapping infusion(s) included)."
+        )
+
+    return SweepMultiInfusionAnalysis(
+        params=params,
+        source_h5=raw.recording.path,
+        sweep_name=raw.sweep.name,
+        fp_channel=position,
+        fp_units=raw.channel_unit(params.fp_color),
+        syringe_channel=syringe,
+        duration_s=raw.duration,
+        output_hz=aligned_fp.output_hz,
+        edge_margin_s=aligned_fp.edge_margin_s,
+        time_s=relative,
+        dff=dff_avg,
+        z=z_avg,
+        smoothed_dff=sm_dff,
+        smoothed_z=sm_z,
+        events=events,
+        aligned_fp=aligned_fp,
+        effective_baseline_mode=eff_mode,
+        sweep_bleach_detrend=used_bleach,
+        baseline_method=baseline_desc,
+        message=" ".join(warnings),
+    )
