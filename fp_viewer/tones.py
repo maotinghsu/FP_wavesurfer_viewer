@@ -65,6 +65,9 @@ class ToneAnalysis:
 def mirrored_edges(trials, session, raw, alignment, cancel):
     """Identify unique DO3 windows before using the measured WaveSurfer rise."""
     rises, falls = session.do3_host, session.do3_fall_host
+    if getattr(session, "do3_is_pure_markers", False):
+        if len(rises) < 3 or float(np.ptp(np.diff(np.asarray(rises, dtype=float)))) <= 0.05:
+            return {}
     if alignment.status != "automatic" or alignment.matched <= 0 or not len(rises) or len(rises) != len(falls):
         return {}
     ws_matched = raw.alignment_rises[alignment.first_ws_index : alignment.first_ws_index + alignment.matched]

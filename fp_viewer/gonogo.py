@@ -228,17 +228,26 @@ def analyze_gonogo(
         if not len(bouts):
             voluntary_msg = "No voluntary bout onsets detected in the observed piezo samples."
 
-    # Harp TTL reward delivery candidates (P0 mirrored on NI alignment channel, or alignment TTLs).
+    # Harp TTL reward delivery candidates (P0 mirrored on NI alignment channel, or legacy alignment TTLs).
     reward_msg = ""
     if len(session.p0_host):
         reward_times, reward_source, reward_msg = reward_onsets(
             raw, session, alignment, RewardParameters(source="auto")
         )
         reward_times = np.sort(np.asarray(reward_times, dtype=float))
-    elif alignment.status == "automatic" and alignment.matched > 0:
+    elif (
+        alignment.status == "automatic"
+        and alignment.matched > 0
+        and not session.p0_log_present
+        and not session.do3_is_pure_markers
+    ):
         ws_slice = raw.alignment_rises[alignment.first_ws_index : alignment.first_ws_index + alignment.matched]
         reward_times = np.sort(ws_slice.copy())
         reward_source = "Harp alignment-channel TTL pulses"
+    elif session.p0_log_present or session.do3_is_pure_markers:
+        reward_times = np.empty(0)
+        reward_source = "P0 rewards"
+        reward_msg = "No reward deliveries logged in P0Pulses.csv."
     else:
         reward_times = np.empty(0)
         reward_source = "Harp TTL rewards"

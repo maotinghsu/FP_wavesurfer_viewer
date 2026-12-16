@@ -99,6 +99,16 @@ class RewardAnalysis:
                 "sem": "Sample SD across included trials divided by sqrt(n); unavailable for n < 2"}
 
 
+def _has_periodic_do3_spacing(session) -> bool:
+    if not getattr(session, "do3_is_pure_markers", False):
+        return False
+    rises = getattr(session, "do3_host", ())
+    if len(rises) < 3:
+        return True
+    diffs = np.diff(np.asarray(rises, dtype=float))
+    return float(np.ptp(diffs)) <= 0.05
+
+
 def reward_onsets(raw: RawRecording, session: SessionData, alignment: Alignment,
                   params: RewardParameters) -> tuple[np.ndarray, str, str]:
     if params.source == "none":
@@ -113,10 +123,9 @@ def reward_onsets(raw: RawRecording, session: SessionData, alignment: Alignment,
         return np.empty(0), "P0 rewards", message
     if not alignment.usable:
         return np.empty(0), "P0 rewards", "Session timing is unresolved. Resolve timing, or explicitly select measured alignment-channel reward pulses."
-    # Prefer measured NI edges when the P0 command also generated a DO3 edge.
-    # This also handles P0 being a subset of a larger DO3 pulse sequence or
-    # WaveSurfer having extra leading/trailing alignment pulses.
-    if alignment.status == "automatic" and alignment.matched > 0:
+    # Prefer measured NI edges when the P0 command also generated a DO3 edge
+    # (legacy mirrored mode; skipped when DO3 is strictly pure periodic markers).
+    if not _has_periodic_do3_spacing(session) and alignment.status == "automatic" and alignment.matched > 0:
         ws_slice = raw.alignment_rises[alignment.first_ws_index : alignment.first_ws_index + alignment.matched]
         do3_slice = session.do3_host[alignment.first_host_index : alignment.first_host_index + alignment.matched]
         if len(ws_slice) == alignment.matched and len(do3_slice) == alignment.matched:
@@ -127,6 +136,8 @@ def reward_onsets(raw: RawRecording, session: SessionData, alignment: Alignment,
                                np.abs(do3_slice[indexes] - session.p0_host), previous, indexes)
             if len(np.unique(indexes)) == len(indexes) and np.all(np.abs(do3_slice[indexes] - session.p0_host) <= .002):
                 return ws_slice[indexes].copy(), "P0 rewards mirrored on the alignment channel (NI edges)", ""
+    if session.clock_domain == "harp":
+        return alignment.to_ws(session.p0_host), "P0 rewards aligned via B1 Harp clock", ""
     return alignment.to_ws(session.p0_host), "P0 rewards mapped from host timestamps", "Reward times use the session clock fit; direct mirrored NI edges were not identified."
 
 

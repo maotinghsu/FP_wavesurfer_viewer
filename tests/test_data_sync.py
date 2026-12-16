@@ -260,3 +260,94 @@ def test_gonogo_discovery_subsequence_alignment_and_resilient_piezo(example, tmp
         cancel=None,
     )
     assert edges == {1: pytest.approx(float(ws_match[1]))}
+
+
+def test_b1_harp_clock_domain_and_pure_do3_markers(tmp_path):
+    """B1 Harp columns take precedence over host columns and pure DO3 markers disable mirroring."""
+    import csv
+
+    from fp_viewer.tones import analyze_tones
+
+    folder = tmp_path / "M1_Harp_2026-12-16"
+    folder.mkdir()
+    host_shift = 0.035  # Distinct 35 ms host-vs-Harp offset to verify Harp axis selection
+
+    # Pure 1 Hz DO3 markers with both host and B1 Harp columns
+    with (folder / "DO3Pulses.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow([
+            "pulse_type", "rising_host_elapsed_s", "falling_host_elapsed_s",
+            "actual_width_ms", "rising_harp_elapsed_s", "falling_harp_elapsed_s",
+        ])
+        w.writerow(["start", "1.000000", "1.100000", "100.000", "1.035000", "1.135000"])
+        for t_h in (2.0, 3.0, 4.0, 5.0):
+            w.writerow(["periodic", f"{t_h:.6f}", f"{t_h + 0.1:.6f}", "100.000", f"{t_h + host_shift:.6f}", f"{t_h + host_shift + 0.1:.6f}"])
+
+    with (folder / "P0Pulses.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow([
+            "pulse_type", "rising_host_elapsed_s", "falling_host_elapsed_s",
+            "actual_width_ms", "rising_harp_elapsed_s", "falling_harp_elapsed_s",
+        ])
+        w.writerow(["single", "2.000000", "2.400000", "400.000", "2.035000", "2.435000"])
+
+    with (folder / "Trials.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow([
+            "sound_id", "status", "sound_start_host_elapsed_s", "sound_stop_host_elapsed_s",
+            "sound_start_harp_elapsed_s", "sound_stop_harp_elapsed_s",
+        ])
+        w.writerow([10, "completed_no_infusion", "3.000000", "3.050000", "3.035000", "3.085000"])
+
+    piezo_t = np.arange(0.5, 6.0, 0.001)
+    np.savetxt(
+        folder / "PiezoTrace.csv",
+        np.column_stack((piezo_t, np.zeros_like(piezo_t))),
+        delimiter=",",
+        header="harp_elapsed_s,voltage_v",
+        comments="",
+    )
+
+    video = cv2.VideoWriter(str(folder / "M1_cam0.avi"), cv2.VideoWriter_fourcc(*"MJPG"), 10, (32, 24))
+    assert video.isOpened()
+    for i in range(5):
+        video.write(np.full((24, 32, 3), i * 10, dtype=np.uint8))
+    video.release()
+    with (folder / "VideoTimestamps_cam0.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["host_elapsed_s", "camera_timestamp_ns", "harp_elapsed_s"])
+        for i in range(5):
+            w.writerow([f"{1.0 + i * 0.1:.6f}", str(1000 + i * 100), f"{1.0 + host_shift + i * 0.1:.6f}"])
+    with (folder / "CameraPulses_cam0.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["harp_elapsed_s"])
+        for i in range(5):
+            w.writerow([f"{1.0 + host_shift + i * 0.1:.6f}"])
+
+    (folder / "recording_summary.json").write_text(
+        json.dumps({
+            "duration_s": 6.0,
+            "do3": {"enabled": True, "marker_mode": True},
+            "clock_alignment": {"mode": "b1_only", "reference_clock": "B1_harp_elapsed_s", "warning": ""},
+        }),
+        encoding="utf-8",
+    )
+
+    sess = load_session(folder)
+    assert sess.clock_domain == "harp"
+    assert sess.do3_is_pure_markers is True
+    assert np.allclose(sess.do3_host, np.array([1.0, 2.0, 3.0, 4.0, 5.0]) + host_shift)
+    assert np.allclose(sess.p0_host, [2.035])
+    assert sess.sound_trials[0].start_host_s == pytest.approx(3.035)
+    assert np.allclose(sess.cameras[0].host_times[:2], [1.035, 1.135])
+
+    ws_rises = sess.do3_host + 5.0  # Exact WS = harp + 5.0 s
+    aligned = align(ws_rises, sess.do3_host)
+    assert aligned.usable
+    raw = type("RawStub", (), {"alignment_rises": ws_rises, "syringe_intervals": np.empty((0, 2)), "duration": 12.0})()
+    onsets, label, msg = reward_onsets(raw, sess, aligned, RewardParameters(source="auto"))
+    assert "B1 Harp clock" in label
+    assert msg == ""
+    assert np.allclose(onsets, [7.035])  # Even when t=2.035 coincided with a 1 Hz DO3 marker, uses Harp clock!
+    assert mirrored_edges(sess.sound_trials, sess, raw, aligned, cancel=None) == {}
+

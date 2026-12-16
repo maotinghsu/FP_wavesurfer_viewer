@@ -435,3 +435,108 @@ def test_gonogo_gui_single_and_multi_workflows(app, tmp_path):
         wait_for(lambda: not window.isVisible())
         window.deleteLater()
         app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_gonogo_pure_do3_markers_empty_p0_never_misclassifies_markers_as_rewards(tmp_path):
+    """Empty P0Pulses.csv + pure DO3 markers must yield zero RewardDelivery events even with +35 ms offset."""
+    fs = 2000.0
+    duration_s = 12.0
+    carrier_hz = 231.0
+    offset_ws_minus_harp = 4.0
+    host_to_harp_shift = 0.035
+    h5_dir = tmp_path / "Wavesurfer"
+    sess_dir = tmp_path / "Go_NoGo" / "M9_Harp_0001"
+    h5_dir.mkdir(parents=True)
+    sess_dir.mkdir(parents=True)
+
+    t = np.arange(int(duration_s * fs)) / fs
+    envelope = np.full_like(t, 2.0)
+    envelope += 0.3 * np.exp(-0.5 * ((t - 6.5) / 0.25) ** 2)
+    fp_signal = envelope * np.sin(2.0 * np.pi * carrier_hz * t)
+    marker_harp = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    align_trace = np.zeros_like(t)
+    for mp in marker_harp + offset_ws_minus_harp:
+        align_trace[(t >= mp) & (t < mp + 0.1)] = 5.0
+    scans = np.zeros((5, len(t)), dtype=np.int16)
+    scans[2] = np.round(align_trace * 1000.0).astype(np.int16)
+    scans[4] = np.round(fp_signal * 1000.0).astype(np.int16)
+    h5_path = h5_dir / "M9_Harp_0001.h5"
+    with h5py.File(h5_path, "w") as f:
+        h = f.create_group("header")
+        h["AcquisitionSampleRate"] = [[fs]]
+        h["AIChannelNames"] = [b"Cell", b"LFP", b"Harp", b"Syringe", b"FP_Red_Sig"]
+        h["AIChannelUnits"] = [b"mV", b"mV", b"V", b"V", b"V"]
+        h["IsAIChannelActive"] = np.ones((5, 1), dtype=np.uint8)
+        h["AIScalingCoefficients"] = np.tile([0.0, 0.001, 0.0, 0.0], (5, 1))
+        h["AIChannelScales"] = np.ones((5, 1), dtype=float)
+        sw = f.create_group("sweep_0001")
+        sw["analogScans"] = scans
+        sw["timestamp"] = [[0.0]]
+
+    with (sess_dir / "DO3Pulses.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow([
+            "pulse_type", "rising_host_elapsed_s", "falling_host_elapsed_s",
+            "actual_width_ms", "rising_harp_elapsed_s", "falling_harp_elapsed_s",
+        ])
+        for idx, mh in enumerate(marker_harp):
+            w.writerow([
+                "start" if idx == 0 else "periodic",
+                f"{mh - host_to_harp_shift:.6f}",
+                f"{mh - host_to_harp_shift + 0.1:.6f}",
+                "100.000",
+                f"{mh:.6f}",
+                f"{mh + 0.1:.6f}",
+            ])
+
+    # Header-only P0Pulses.csv (zero rewards)
+    (sess_dir / "P0Pulses.csv").write_text(
+        "pulse_type,rising_host_elapsed_s,falling_host_elapsed_s,actual_width_ms,rising_harp_elapsed_s,falling_harp_elapsed_s\n",
+        encoding="utf-8",
+    )
+    # Stimulus at harp = 2.000 (host = 1.965) -> WS onset MUST be 2.0 + 4.0 = 6.000 (using harp_elapsed_s!)
+    with (sess_dir / "ResponseStat.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow([
+            "trial", "trial_type", "is_catch", "response",
+            "reaction_time_s", "iti_s", "penalty_s", "timestamp_s", "harp_elapsed_s",
+        ])
+        w.writerow([1, "NoGo", 0, "CorrectRejection", "", "1.000", "0.000", f"{2.0 - host_to_harp_shift:.4f}", "2.000000"])
+    with (sess_dir / "GoTone_StateTransitions.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["trial", "state_id", "elapsed_time_s", "harp_elapsed_s"])
+        w.writerow([1, "ITI", f"{1.2 - host_to_harp_shift:.6f}", "1.200000"])
+        w.writerow([1, "NoGo", f"{2.0 - host_to_harp_shift:.6f}", "2.000000"])
+        w.writerow([1, "CorrectRejection", f"{3.0 - host_to_harp_shift:.6f}", "3.000000"])
+    with (sess_dir / "Trials.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["start_host_elapsed_s", "end_host_elapsed_s", "preceding_iti_s", "status", "start_harp_elapsed_s", "end_harp_elapsed_s"])
+        w.writerow([f"{1.2 - host_to_harp_shift:.6f}", f"{3.0 - host_to_harp_shift:.6f}", "1.000", "completed", "1.200000", "3.000000"])
+
+    piezo_t = np.arange(0.5, 7.5, 0.001)
+    np.savetxt(
+        sess_dir / "PiezoTrace.csv",
+        np.column_stack((piezo_t, np.full_like(piezo_t, 0.005))),
+        delimiter=",",
+        header="harp_elapsed_s,voltage_v",
+        comments="",
+    )
+    (sess_dir / "recording_summary.json").write_text(
+        json.dumps({"program": "gonogo", "duration_s": 7.5, "do3": {"enabled": True, "marker_mode": True}}),
+        encoding="utf-8",
+    )
+
+    rec = inspect_h5(h5_path)
+    params = Parameters(carrier_hz=carrier_hz, lowpass_hz=10.0, output_hz=50.0, bleach_detrend=False)
+    raw = load_recording(rec, "sweep_0001", params)
+    sess = load_session(sess_dir)
+    assert sess.clock_domain == "harp"
+    assert sess.do3_is_pure_markers is True
+    alignment = align_sweep(raw.alignment_rises, sess.do3_host, raw.duration, session_duration=sess.duration_s)
+    assert alignment.usable
+    processed = demodulate(raw.fp, rec.fs, params)
+    res = analyze_gonogo(raw, sess, processed, alignment, GoNoGoParameters(pre_s=1.5, post_s=2.0, signal="dff"))
+    assert len(res.reward_events) == 0
+    assert res.groups["CorrectRejection"].detected == 1
+    assert res.trials[0]["onset_s"] == pytest.approx(6.0, abs=1e-4)
+

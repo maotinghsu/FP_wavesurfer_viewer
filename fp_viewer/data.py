@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -141,6 +142,8 @@ class SessionData:
     gonogo_trials: list[GoNoGoTrial] = field(default_factory=list)
     manual_reward_host: np.ndarray = field(default_factory=lambda: np.empty(0))
     duration_s: float | None = None
+    clock_domain: str = "host"
+    do3_is_pure_markers: bool = False
 
 
 def inspect_h5(path: Path) -> Recording:
@@ -468,7 +471,9 @@ def numeric_csv(path: Path, columns: tuple[str, ...], *, allow_nonfinite_values=
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         header = next(csv.reader(handle))
     indexes = [header.index(c) for c in columns]
-    data = np.loadtxt(path, delimiter=",", skiprows=1, usecols=indexes, ndmin=2, encoding="utf-8-sig")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        data = np.loadtxt(path, delimiter=",", skiprows=1, usecols=indexes, ndmin=2, encoding="utf-8-sig")
     if data.size == 0:
         return np.empty((0, len(columns)))
     checked = data[:, 0] if allow_nonfinite_values else data
@@ -516,7 +521,37 @@ def _load_piezo_csv(path: Path) -> tuple[np.ndarray, np.ndarray, int]:
     return times[keep], volts[keep], dropped
 
 
-def read_gonogo_trials(folder: Path, cancel=None) -> list[GoNoGoTrial]:
+def _csv_columns(path: Path) -> set[str]:
+    if not path.is_file():
+        return set()
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            return set(next(csv.reader(handle), ()))
+    except (OSError, csv.Error):
+        return set()
+
+
+def _detect_do3_marker_mode(do3_path: Path, summary: dict | None) -> bool:
+    if isinstance(summary, dict):
+        do3_info = summary.get("do3")
+        if isinstance(do3_info, dict) and "marker_mode" in do3_info:
+            return bool(do3_info["marker_mode"])
+    if not do3_path.is_file():
+        return False
+    try:
+        with do3_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            if "pulse_type" not in (reader.fieldnames or ()):
+                return False
+            for row in reader:
+                if (row.get("pulse_type") or "").strip() in ("start", "periodic"):
+                    return True
+    except (OSError, csv.Error):
+        return False
+    return False
+
+
+def read_gonogo_trials(folder: Path, cancel=None, *, use_harp: bool = False) -> list[GoNoGoTrial]:
     """Read Go/NoGo behavioral trials from ResponseStat.csv + GoTone_StateTransitions.csv + Trials.csv."""
     resp_path = folder / "ResponseStat.csv"
     if not resp_path.is_file():
@@ -537,7 +572,9 @@ def read_gonogo_trials(folder: Path, cancel=None) -> list[GoNoGoTrial]:
                         continue
                     if trial_num <= 0:
                         continue
-                    t_val = _optional_float(row.get("elapsed_time_s"))
+                    t_val = _optional_float(row.get("harp_elapsed_s")) if use_harp else None
+                    if t_val is None:
+                        t_val = _optional_float(row.get("elapsed_time_s"))
                     state = (row.get("state_id") or "").strip()
                     if t_val is not None and state:
                         bucket = transitions.setdefault(trial_num, {})
@@ -552,10 +589,13 @@ def read_gonogo_trials(folder: Path, cancel=None) -> list[GoNoGoTrial]:
             if {"start_host_elapsed_s", "end_host_elapsed_s"}.issubset(cols):
                 for idx, row in enumerate(reader, 1):
                     checkpoint(cancel)
-                    trial_bounds[idx] = (
-                        _optional_float(row.get("start_host_elapsed_s")),
-                        _optional_float(row.get("end_host_elapsed_s")),
-                    )
+                    s_val = _optional_float(row.get("start_harp_elapsed_s")) if use_harp else None
+                    if s_val is None:
+                        s_val = _optional_float(row.get("start_host_elapsed_s"))
+                    e_val = _optional_float(row.get("end_harp_elapsed_s")) if use_harp else None
+                    if e_val is None:
+                        e_val = _optional_float(row.get("end_host_elapsed_s"))
+                    trial_bounds[idx] = (s_val, e_val)
 
     result: list[GoNoGoTrial] = []
     with resp_path.open("r", encoding="utf-8-sig", newline="") as stream:
@@ -573,7 +613,9 @@ def read_gonogo_trials(folder: Path, cancel=None) -> list[GoNoGoTrial]:
             rt = _optional_float(row.get("reaction_time_s"))
             iti = _optional_float(row.get("iti_s"))
             penalty = _optional_float(row.get("penalty_s"))
-            ts = _optional_float(row.get("timestamp_s"))
+            ts = _optional_float(row.get("harp_elapsed_s")) if use_harp else None
+            if ts is None:
+                ts = _optional_float(row.get("timestamp_s"))
 
             trans = transitions.get(trial_num, {})
             stim_trans = None
@@ -617,8 +659,8 @@ def read_gonogo_trials(folder: Path, cancel=None) -> list[GoNoGoTrial]:
     return result
 
 
-def read_manual_rewards(folder: Path, cancel=None) -> np.ndarray:
-    """Read ManualReward host elapsed timestamps from GoTone_StateTransitions.csv."""
+def read_manual_rewards(folder: Path, cancel=None, *, use_harp: bool = False) -> np.ndarray:
+    """Read ManualReward timestamps from GoTone_StateTransitions.csv."""
     trans_path = folder / "GoTone_StateTransitions.csv"
     if not trans_path.is_file():
         return np.empty(0, dtype=float)
@@ -632,7 +674,9 @@ def read_manual_rewards(folder: Path, cancel=None) -> np.ndarray:
             checkpoint(cancel)
             if (row.get("state_id") or "").strip() != "ManualReward":
                 continue
-            t_val = _optional_float(row.get("elapsed_time_s"))
+            t_val = _optional_float(row.get("harp_elapsed_s")) if use_harp else None
+            if t_val is None:
+                t_val = _optional_float(row.get("elapsed_time_s"))
             if t_val is not None:
                 times.append(t_val)
     if not times:
@@ -640,7 +684,7 @@ def read_manual_rewards(folder: Path, cancel=None) -> np.ndarray:
     return np.sort(np.asarray(times, dtype=float))
 
 
-def read_sound_trials(path: Path, cancel=None) -> list[SoundTrial]:
+def read_sound_trials(path: Path, cancel=None, *, use_harp: bool = False) -> list[SoundTrial]:
     def timestamp(value):
         try:
             seconds = float(value)
@@ -660,8 +704,21 @@ def read_sound_trials(path: Path, cancel=None) -> list[SoundTrial]:
             checkpoint(cancel)
             if None in row or any(value is None for value in row.values()):
                 raise ValueError(f"Incomplete Trials.csv row for trial {number}")
-            trials.append(SoundTrial(number, int(row["sound_id"]), timestamp(row["sound_start_host_elapsed_s"]),
-                                     timestamp(row["sound_stop_host_elapsed_s"]), row["status"].strip()))
+            start = (
+                timestamp(row.get("sound_start_harp_elapsed_s"))
+                if use_harp and "sound_start_harp_elapsed_s" in columns
+                else None
+            )
+            if start is None:
+                start = timestamp(row["sound_start_host_elapsed_s"])
+            stop = (
+                timestamp(row.get("sound_stop_harp_elapsed_s"))
+                if use_harp and "sound_stop_harp_elapsed_s" in columns
+                else None
+            )
+            if stop is None:
+                stop = timestamp(row["sound_stop_host_elapsed_s"])
+            trials.append(SoundTrial(number, int(row["sound_id"]), start, stop, row["status"].strip()))
     return trials
 
 
@@ -673,44 +730,83 @@ def load_session(path: Path | None, cancel=None, progress=lambda _: None) -> Ses
     path = Path(path)
     progress("Reading TwoCamera timestamps and traces…")
     checkpoint(cancel)
+    summary_data: dict | None = None
     summary_path = path / "recording_summary.json"
     if summary_path.is_file():
         try:
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
-            dur = _optional_float(summary.get("duration_s"))
+            summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+            dur = _optional_float(summary_data.get("duration_s"))
             if dur is not None and dur > 0:
                 result.duration_s = dur
+            align_meta = summary_data.get("clock_alignment")
+            if isinstance(align_meta, dict) and align_meta.get("warning"):
+                result.warnings.append(str(align_meta["warning"]))
         except (OSError, ValueError, TypeError):
-            pass
-    try:
-        result.do3_host = numeric_csv(path / "DO3Pulses.csv", ("rising_host_elapsed_s",))[:, 0]
-    except (OSError, ValueError, StopIteration) as exc:
-        result.warnings.append(f"DO3 alignment log unavailable: {exc}")
-    result.p0_log_present = (path / "P0Pulses.csv").exists()
-    if result.p0_log_present:
+            summary_data = None
+
+    do3_path = path / "DO3Pulses.csv"
+    do3_cols = _csv_columns(do3_path)
+    result.do3_is_pure_markers = _detect_do3_marker_mode(do3_path, summary_data)
+    loaded_do3 = False
+    if "rising_harp_elapsed_s" in do3_cols:
         try:
-            result.p0_host = numeric_csv(path / "P0Pulses.csv", ("rising_host_elapsed_s",))[:, 0]
+            harp_rises = numeric_csv(do3_path, ("rising_harp_elapsed_s",))[:, 0]
+            if len(harp_rises):
+                result.do3_host = harp_rises
+                result.clock_domain = "harp"
+                loaded_do3 = True
+        except (OSError, ValueError, StopIteration):
+            loaded_do3 = False
+    if not loaded_do3:
+        try:
+            result.do3_host = numeric_csv(do3_path, ("rising_host_elapsed_s",))[:, 0]
+            result.clock_domain = "host"
         except (OSError, ValueError, StopIteration) as exc:
-            result.warnings.append(f"P0 reward log unavailable: {exc}")
+            result.warnings.append(f"DO3 alignment log unavailable: {exc}")
+
+    use_harp = result.clock_domain == "harp"
+    p0_path = path / "P0Pulses.csv"
+    result.p0_log_present = p0_path.exists()
+    if result.p0_log_present:
+        loaded_p0 = False
+        if use_harp and "rising_harp_elapsed_s" in _csv_columns(p0_path):
+            try:
+                p0_harp = numeric_csv(p0_path, ("rising_harp_elapsed_s",))[:, 0]
+                if len(p0_harp):
+                    result.p0_host = p0_harp
+                    loaded_p0 = True
+            except (OSError, ValueError, StopIteration):
+                loaded_p0 = False
+        if not loaded_p0:
+            try:
+                result.p0_host = numeric_csv(p0_path, ("rising_host_elapsed_s",))[:, 0]
+            except (OSError, ValueError, StopIteration) as exc:
+                result.warnings.append(f"P0 reward log unavailable: {exc}")
+
     trials_path = path / "Trials.csv"
     if trials_path.is_file():
         try:
-            result.sound_trials = read_sound_trials(trials_path, cancel)
+            result.sound_trials = read_sound_trials(trials_path, cancel, use_harp=use_harp)
         except (OSError, ValueError, csv.Error) as exc:
             result.warnings.append(f"Sound trials unavailable: {exc}")
     if (path / "ResponseStat.csv").is_file():
         try:
-            result.gonogo_trials = read_gonogo_trials(path, cancel)
+            result.gonogo_trials = read_gonogo_trials(path, cancel, use_harp=use_harp)
         except (OSError, ValueError, csv.Error) as exc:
             result.warnings.append(f"Go/NoGo trials unavailable: {exc}")
     if (path / "GoTone_StateTransitions.csv").is_file():
         try:
-            result.manual_reward_host = read_manual_rewards(path, cancel)
+            result.manual_reward_host = read_manual_rewards(path, cancel, use_harp=use_harp)
         except (OSError, ValueError, csv.Error) as exc:
             result.warnings.append(f"Manual reward timestamps unavailable: {exc}")
     if len(result.do3_host):
+        pair_cols = (
+            ("rising_harp_elapsed_s", "falling_harp_elapsed_s")
+            if use_harp
+            else ("rising_host_elapsed_s", "falling_host_elapsed_s")
+        )
         try:
-            do3 = numeric_csv(path / "DO3Pulses.csv", ("rising_host_elapsed_s", "falling_host_elapsed_s"))
+            do3 = numeric_csv(do3_path, pair_cols)
             if np.array_equal(do3[:, 0], result.do3_host):
                 result.do3_fall_host = do3[:, 1]
         except (OSError, ValueError, StopIteration) as exc:
@@ -743,20 +839,36 @@ def load_session(path: Path | None, cancel=None, progress=lambda _: None) -> Ses
         if len(videos) != 1:
             result.warnings.append(f"Camera {channel}: expected one video (.avi/.mp4), found {len(videos)}.")
             continue
-        try:
-            timestamps = numeric_csv(path / f"VideoTimestamps_cam{channel}.csv", ("host_elapsed_s",))[:, 0]
-            if not len(timestamps):
-                raise ValueError("Empty frame timestamp log")
-        except (OSError, ValueError, StopIteration) as exc:
-            result.warnings.append(f"Camera {channel}: timestamps unavailable ({exc}); video synchronization disabled.")
-            continue
+        video_ts_path = path / f"VideoTimestamps_cam{channel}.csv"
+        vcols = _csv_columns(video_ts_path)
+        timestamps = None
+        used_video_harp = False
+        if use_harp and "harp_elapsed_s" in vcols:
+            try:
+                candidate_ts = numeric_csv(video_ts_path, ("harp_elapsed_s",))[:, 0]
+                if len(candidate_ts):
+                    timestamps = candidate_ts
+                    used_video_harp = True
+            except (OSError, ValueError, StopIteration):
+                timestamps = None
+        if timestamps is None:
+            try:
+                timestamps = numeric_csv(video_ts_path, ("host_elapsed_s",))[:, 0]
+                if not len(timestamps):
+                    raise ValueError("Empty frame timestamp log")
+            except (OSError, ValueError, StopIteration) as exc:
+                result.warnings.append(f"Camera {channel}: timestamps unavailable ({exc}); video synchronization disabled.")
+                continue
         pulse_count = None
         pulse_path = path / f"CameraPulses_cam{channel}.csv"
         if pulse_path.exists():
             try:
-                pulse_count = len(numeric_csv(pulse_path, ("harp_elapsed_s",)))
+                pulse_times = numeric_csv(pulse_path, ("harp_elapsed_s",))[:, 0]
+                pulse_count = len(pulse_times)
                 if pulse_count != len(timestamps):
                     result.warnings.append(f"Camera {channel}: {len(timestamps):,} frame timestamps vs {pulse_count:,} Harp pulses; using frame timestamps.")
+                elif use_harp and not used_video_harp:
+                    timestamps = pulse_times
             except (OSError, ValueError, StopIteration) as exc:
                 result.warnings.append(f"Camera {channel}: pulse log unreadable ({exc}).")
         result.cameras.append(Camera(channel, videos[0], timestamps, pulse_count))

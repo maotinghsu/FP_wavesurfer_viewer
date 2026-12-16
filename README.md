@@ -17,7 +17,7 @@ Use the top-right mode switcher to move between workspaces at any time.
 ## Workspaces & Features
 
 ### 1. Recording Preview
-Single-recording FP analysis with pulse-based alignment to `DO3Pulses.csv` and synchronized dual-camera video playback.
+Single-recording FP analysis with pulse-based alignment to `DO3Pulses.csv` (automatically preferring TwoCamera's canonical B1 Harp `harp_elapsed_s` axis when available, falling back to legacy host timestamps cleanly) and synchronized dual-camera video playback (using `VideoTimestamps_cam*.csv` `harp_elapsed_s` when aligned). When `DO3` carries pure periodic markers, `DO3` edges are never misclassified as reward or sound TTLs.
 - **FP extraction:** Red and/or Green channels via **Carrier demodulation** (531 / 331 Hz) or **Interleaved TTL** (WaveSurfer AO schedule or external TTL AI channels, with optional dark-cycle subtraction), plus optional **Dark-environment baseline H5** subtraction and whole-sweep **Exp bleach detrend**.
 - **Analysis tabs:**
   - **Recording overview** & **WaveSurfer channels** (native-rate traces + TTL ON/dark QC overlay)
