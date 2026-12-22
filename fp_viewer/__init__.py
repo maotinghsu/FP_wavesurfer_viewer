@@ -1,3 +1,3 @@
 """Offline fiber-photometry preview for WaveSurfer and TwoCamera recordings."""
 
-__version__ = "1.17.2"
+__version__ = "1.19.0"

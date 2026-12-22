@@ -2,7 +2,7 @@
 
 Offline desktop viewer and analysis tool for **WaveSurfer** fiber-photometry (FP) recordings synchronized with **TwoCamera** videos (`.avi` / `.mp4`) and **Harp** behavioral logs. Original data files are never modified.
 
-> **Version:** 1.17.2 · **Python:** 3.10 (`rig` conda environment) · Detailed architecture & changelog: [`AGENTS.md`](AGENTS.md)
+> **Version:** 1.19.0 · **Python:** 3.10 (`rig` conda environment) · Detailed architecture & changelog: [`AGENTS.md`](AGENTS.md)
 
 ## Quick Start
 
@@ -18,7 +18,8 @@ Use the top-right mode switcher to move between workspaces at any time.
 
 ### 1. Recording Preview
 Single-recording FP analysis with pulse-based alignment to `DO3Pulses.csv` (automatically preferring TwoCamera's canonical B1 Harp `harp_elapsed_s` axis when available, falling back to legacy host timestamps cleanly) and synchronized dual-camera video playback (using `VideoTimestamps_cam*.csv` `harp_elapsed_s` when aligned). When `DO3` carries pure periodic markers, `DO3` edges are never misclassified as reward or sound TTLs.
-- **FP extraction:** Red and/or Green channels via **Carrier demodulation** (531 / 331 Hz) or **Interleaved TTL** (WaveSurfer AO schedule or external TTL AI channels, with optional dark-cycle subtraction), plus optional **Dark-environment baseline H5** subtraction and whole-sweep **Exp bleach detrend**.
+- **FP extraction:** Red and/or Green channels via **Carrier demodulation** (531 / 331 Hz) or **Interleaved TTL** (WaveSurfer AO schedule or external TTL AI channels, with optional dark-cycle subtraction), plus optional **Dark-environment baseline H5** subtraction, **Post-extraction low-pass filter** (`None`, zero-phase **Butterworth** with editable order and exact −3 dB cutoff, or zero-ringing **Gaussian** with −3 dB cutoff, default `10 Hz`), and whole-sweep **Exp bleach detrend**.
+- **Normalization metrics:** Select **ΔF/F₀ (%)**, **Z-score**, or **Spont. peak norm** (`ΔF/F₀ / A_spont`, rescaling each session by the mean amplitude of the top `10%` spontaneous local peaks `≥ 0.2% ΔF/F₀` in its pre-infusion or event-free `[−5, +30] s`-masked baseline, with editable thresholds and Fit QC peak overlays).
 - **Analysis tabs:**
   - **Recording overview** & **WaveSurfer channels** (native-rate traces + TTL ON/dark QC overlay)
   - **Reward average + first lick**, **Tone-aligned FP**, and **Lick-aligned FP & QC** (per-event exclusion & video sync)

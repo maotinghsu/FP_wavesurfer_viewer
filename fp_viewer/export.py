@@ -13,7 +13,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from . import __version__
 from .data import RawRecording, SessionData, piezo_samples
-from .epochs import BASELINE_METHOD, BASELINE_MODES, DFF_FORMULA, FIT_FIELDS, Z_FIELDS
+from .epochs import BASELINE_METHOD, BASELINE_MODES, DFF_FORMULA, FIT_FIELDS, Z_FIELDS, signal_axis_label
 from .gonogo import GONOGO_CATEGORIES, GoNoGoAnalysis
 from .infusions import (
     CONDITIONS,
@@ -118,6 +118,7 @@ def export_result(destination: Path, raw: RawRecording, session: SessionData,
             item["carrier_hz"] = params.green_carrier_hz if color == "green" else params.carrier_hz
         item["sweep_bleach"] = proc.sweep_bleach.metadata() if proc.sweep_bleach is not None else None
         item["dark_baseline"] = proc.dark_baseline.metadata() if proc.dark_baseline is not None else None
+        item["post_filter"] = proc.post_filter.metadata() if proc.post_filter is not None else None
         return item
 
     metadata = {
@@ -213,6 +214,7 @@ def export_envelope(folder, raw, session, result, alignment, units, color, cance
     if margin > 0:
         fp.axvspan(0, margin, color="#d74646", alpha=.15)
         fp.axvspan(raw.duration - margin, raw.duration, color="#d74646", alpha=.15)
+    pf_suffix = f" · {result.post_filter.short_summary()}" if result.post_filter is not None else ""
     if result.ttl_info is not None:
         ti = result.ttl_info
         rate_str = f"{ti.median_pulse_rate_hz:.3g} Hz" if np.isfinite(ti.median_pulse_rate_hz) else "n/a"
@@ -220,12 +222,12 @@ def export_envelope(folder, raw, session, result, alignment, units, color, cance
                     if np.isfinite(ti.dark_mean) else "Dark n/a")
         sub_label = "subtracted" if ti.dark_subtracted else "unsubtracted"
         figure.suptitle(
-            f"{color.capitalize()} Interleaved TTL FP · {raw.recording.path.name} · {raw.sweep.name}\n"
+            f"{color.capitalize()} Interleaved TTL FP · {raw.recording.path.name} · {raw.sweep.name}{pf_suffix}\n"
             f"{rate_str} (skip {ti.skip_ms:g} ms, avg {ti.avg_ms:g} ms) · {dark_str} ({sub_label}) · "
             f"Alignment: {alignment.status}"
         )
     else:
-        figure.suptitle(f"{color.capitalize()} FP · {raw.recording.path.name} · {raw.sweep.name}\n"
+        figure.suptitle(f"{color.capitalize()} FP · {raw.recording.path.name} · {raw.sweep.name}{pf_suffix}\n"
                         f"Alignment: {alignment.status} · Orange: syringe · Red: filter edges")
     figure.savefig(folder / png_name, dpi=150)
     figure.clear()
@@ -233,7 +235,7 @@ def export_envelope(folder, raw, session, result, alignment, units, color, cance
 
 def export_event_metric(folder, prefix, relative, result, metric, number_label, cancel):
     checkpoint(cancel)
-    suffix = "_z" if metric == "z" else ""
+    suffix = "_z" if metric == "z" else "_spont" if metric == "spont" else ""
     np.savetxt(folder / f"{prefix}_average{suffix}.csv",
                np.column_stack((relative, result.mean, result.sem, np.full(len(relative), len(result.numbers)))),
                delimiter=",", header=f"relative_time_s,mean_{metric},sem_{metric},n_{number_label}s",
@@ -262,7 +264,8 @@ def export_tones(folder: Path, result: ToneAnalysis, cancel=None):
         writer.writeheader()
         writer.writerows(result.trials)
     use_z = result.z_groups is not None
-    metric_label = "FP z-score" if use_z else "ΔF/F₀ (%)"
+    use_spont = result.spont_groups is not None
+    metric_label = signal_axis_label(result.params.signal)
     figure = Figure(figsize=(9, 6), layout="constrained")
     FigureCanvasAgg(figure)
     axes = figure.subplots(2, 1, sharex=True, sharey=True)
@@ -271,8 +274,12 @@ def export_tones(folder: Path, result: ToneAnalysis, cancel=None):
         export_event_metric(folder, f"tone_{sid}", result.time_s, group, "dff_percent", "trial", cancel)
         if use_z:
             export_event_metric(folder, f"tone_{sid}", result.time_s, result.z_groups[sid], "z", "trial", cancel)
+        if use_spont:
+            export_event_metric(folder, f"tone_{sid}", result.time_s, result.spont_groups[sid], "spont", "trial", cancel)
         display_group = result.display_groups[sid]
         plot_average(axis, result.time_s, display_group, color)
+        if result.params.signal == "spont_peak":
+            axis.axhline(1.0, color="#c43e52", ls=":", lw=0.9)
         axis.axvspan(0, TONE_DURATION_S, color="#8c95a3", alpha=.16)
         axis.set_title(f"{label} · Sound ID {sid} · {len(display_group.numbers)} trials included")
         axis.set_ylabel(metric_label)
@@ -292,6 +299,8 @@ def export_rewards(folder: Path, result: RewardAnalysis, cancel=None):
     export_event_metric(folder, "reward", result.time_s, result.dff, "dff_percent", "trial", cancel)
     if result.z is not None:
         export_event_metric(folder, "reward", result.time_s, result.z, "z", "trial", cancel)
+    if result.spont is not None:
+        export_event_metric(folder, "reward", result.time_s, result.spont, "spont", "trial", cancel)
     n = len(result.display.numbers)
     np.savetxt(folder / "first_lick_histogram.csv",
                np.column_stack((result.bin_edges_s[:-1], result.bin_edges_s[1:], result.lick_counts)),
@@ -314,7 +323,9 @@ def export_rewards(folder: Path, result: RewardAnalysis, cancel=None):
     if not n:
         fp.text(.5, .5, "No eligible FP trials", ha="center", transform=fp.transAxes)
     total = len(result.trials)
-    metric = "FP z-score" if result.z is not None else "ΔF/F₀ (%)"
+    metric = signal_axis_label(result.params.signal)
+    if result.params.signal == "spont_peak":
+        fp.axhline(1.0, color="#c43e52", ls=":", lw=0.9)
     fp.set_title(f"Mean {result.params.fp_color} {metric} ± SEM · {n}/{total} trials")
     fp.set_ylabel(metric)
     edges = result.bin_edges_s
@@ -355,7 +366,11 @@ def export_licks(folder: Path, result: LickAnalysis, cancel=None):
         export_event_metric(folder, key, result.time_s, group.dff, "dff_percent", "event", cancel)
         if group.z is not None:
             export_event_metric(folder, key, result.time_s, group.z, "z", "event", cancel)
+        if group.spont is not None:
+            export_event_metric(folder, key, result.time_s, group.spont, "spont", "event", cancel)
         plot_average(axis, result.time_s, group.display, color)
+        if result.params.signal == "spont_peak":
+            axis.axhline(1.0, color="#c43e52", ls=":", lw=0.9)
         if not n:
             empty_msg = (group.message or
                          ("All eligible events excluded by QC" if any(e.get("qc_excluded") for e in group.events)
@@ -363,13 +378,13 @@ def export_licks(folder: Path, result: LickAnalysis, cancel=None):
             axis.text(.5, .5, empty_msg, ha="center", va="center",
                       wrap=True, transform=axis.transAxes)
         axis.set_title(f"{label} · {n}/{group.detected} events included")
-        axis.set_ylabel("FP z-score" if group.z is not None else "ΔF/F₀ (%)")
+        axis.set_ylabel(signal_axis_label(result.params.signal))
         axis.axvline(0, color="#a64a40", ls="--", lw=1)
         axis.grid(alpha=.18)
     axes[-1].set_xlabel("Time from lick (s)")
     axes[-1].set_xlim(-result.params.pre_s, result.params.post_s)
     p = result.reward_params
-    metric = "FP z-score" if result.params.signal == "z" else "ΔF/F₀ (%)"
+    metric = signal_axis_label(result.params.signal)
     figure.suptitle(f"Lick-aligned mean {p.fp_color} {metric} ± SEM · piezo ≥ {p.lick_threshold_v:g} V")
     with (folder / "lick_events.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(
@@ -507,8 +522,23 @@ def export_sweep_multi_infusions(folder: Path, result: SweepMultiInfusionAnalysi
         )
 
     checkpoint(cancel)
-    use_z = result.z is not None
-    metric_label = "FP z-score" if use_z else "ΔF/F₀ (%)"
+    if result.spont is not None:
+        export_event_metric(folder, "multi_infusion", result.time_s, result.spont, "spont", "infusion", cancel)
+    if result.smoothed_spont is not None:
+        np.savetxt(
+            folder / "multi_infusion_average_smoothed_spont.csv",
+            np.column_stack((
+                result.time_s,
+                result.smoothed_spont.mean,
+                result.smoothed_spont.sem,
+                np.full(len(result.time_s), len(result.smoothed_spont.numbers)),
+            )),
+            delimiter=",",
+            header="relative_time_s,mean_smoothed_spont,sem_smoothed_spont,n_infusions",
+            comments="",
+            fmt="%.10g",
+        )
+    metric_label = signal_axis_label(result.params.signal)
     raw_avg = result.display
     sm_avg = result.smoothed_display
     mode = result.params.trace_display
@@ -525,6 +555,8 @@ def export_sweep_multi_infusions(folder: Path, result: SweepMultiInfusionAnalysi
         axis.axvspan(-result.params.pre_s, 0.0, color="#e6b03c", alpha=0.14)
         axis.axvline(0.0, color="#d17a20", ls="--", lw=1.0)
         axis.axhline(0.0, color="#777777", ls="--", lw=0.8)
+        if result.params.signal == "spont_peak":
+            axis.axhline(1.0, color="#c43e52", ls=":", lw=0.9)
         axis.grid(alpha=0.2)
         axis.set_ylabel(metric_label)
 
@@ -592,13 +624,15 @@ def _write_bleach_trace_csv(path: Path, result: InfusionBleachAnalysis):
            else np.full(len(times), np.nan, dtype=float))
     sm_dff = result.smoothed_dff if result.smoothed_dff is not None else np.full(len(times), np.nan, dtype=float)
     sm_z = result.smoothed_z if result.smoothed_z is not None else np.full(len(times), np.nan, dtype=float)
+    spont = result.spont_norm if result.spont_norm is not None else np.full(len(times), np.nan, dtype=float)
+    sm_spont = result.smoothed_spont if result.smoothed_spont is not None else np.full(len(times), np.nan, dtype=float)
     np.savetxt(
         path,
         np.column_stack((times, rel, result.envelope, result.predicted_f0, result.dff,
-                         result.z_score, sm_dff, sm_z, syringe, filter_edge)),
+                         result.z_score, sm_dff, sm_z, syringe, filter_edge, spont, sm_spont)),
         delimiter=",",
         header="time_s,relative_to_infusion_s,envelope,predicted_f0,dff_percent,z_score,"
-               "smoothed_dff_percent,smoothed_z_score,syringe_high,filter_edge",
+               "smoothed_dff_percent,smoothed_z_score,syringe_high,filter_edge,spont_norm,smoothed_spont_norm",
         comments="",
         fmt="%.10g",
     )
@@ -641,13 +675,31 @@ def export_infusion_bleach(folder: Path, raw: RawRecording, result: InfusionBlea
 
     display = result.display_values
     smoothed = result.smoothed_display
-    metric_label = "FP z-score" if result.params.signal == "z" else "ΔF/F₀ (%)"
+    metric_label = signal_axis_label(result.params.signal)
     if smoothed is not None:
         ax_corr.plot(x, display, lw=.6, color="#147e88", alpha=.35, label="Full-rate")
         ax_corr.plot(x, smoothed, lw=1.6, color="#0d5259", label=f"Smoothed ({result.params.smooth_s:g} s)")
-        ax_corr.legend(loc="upper right")
     else:
         ax_corr.plot(x, display, lw=.7, color="#147e88")
+    if result.params.signal == "spont_peak":
+        ax_corr.axhline(1.0, color="#c43e52", ls=":", lw=1.0)
+        sp = result.spont_info
+        if sp is not None and sp.usable and len(sp.peak_times_s):
+            px = sp.peak_times_s - origin
+            top = sp.top_mask
+            other = ~top
+            env_y = np.interp(sp.peak_times_s, result.time_s, result.envelope)
+            norm_y = sp.peak_values_pct / float(sp.a_ref_pct)
+            if np.any(other):
+                ax_env.scatter(px[other], env_y[other], s=10, color="#8291a0", alpha=0.5, zorder=5)
+                ax_corr.scatter(px[other], norm_y[other], s=10, color="#8291a0", alpha=0.5, zorder=5)
+            if np.any(top):
+                lbl = f"Top {sp.top_pct:g}% peaks ({sp.n_top_peaks}/{sp.n_peaks}, A_spont={sp.a_ref_pct:.3g}%)"
+                ax_env.scatter(px[top], env_y[top], s=22, color="#d93848", edgecolors="white", linewidths=0.5, zorder=6, label=lbl)
+                ax_corr.scatter(px[top], norm_y[top], s=22, color="#d93848", edgecolors="white", linewidths=0.5, zorder=6, label=lbl)
+                ax_env.legend(loc="upper right", fontsize=8)
+    if ax_corr.get_legend_handles_labels()[0]:
+        ax_corr.legend(loc="upper right", fontsize=8)
     if not np.any(np.isfinite(display)):
         ax_corr.text(.5, .5, "Signal unavailable", ha="center", va="center", transform=ax_corr.transAxes)
     ax_corr.axhline(0, color="#777777", ls="--", lw=.9)
@@ -830,18 +882,23 @@ def export_gonogo(folder: Path, result: GoNoGoAnalysis, cancel=None):
         writer.writerows(result.voluntary_events)
 
     use_z = result.params.signal == "z"
-    metric_label = "FP z-score" if use_z else "ΔF/F₀ (%)"
+    use_spont = result.params.signal == "spont_peak"
+    metric_label = signal_axis_label(result.params.signal)
     for key, _, _ in GONOGO_CATEGORIES:
         group = result.groups[key]
         export_event_metric(folder, f"gonogo_{key.lower()}", result.time_s, group.dff, "dff_percent", "event", cancel)
         if use_z and group.z is not None:
             export_event_metric(folder, f"gonogo_{key.lower()}", result.time_s, group.z, "z", "event", cancel)
+        if use_spont and group.spont is not None:
+            export_event_metric(folder, f"gonogo_{key.lower()}", result.time_s, group.spont, "spont", "event", cancel)
 
     figure = Figure(figsize=(13.5, 9.0), layout="constrained")
     FigureCanvasAgg(figure)
     gs = figure.add_gridspec(3, 4, height_ratios=[1.35, 1.0, 1.0])
     ax_overlay = figure.add_subplot(gs[0, :])
     ax_overlay.axvline(0.0, color="#526778", ls="--", lw=1.0)
+    if use_spont:
+        ax_overlay.axhline(1.0, color="#c43e52", ls=":", lw=0.9)
     ax_overlay.grid(alpha=0.2)
     any_included = False
     for key, label, color in GONOGO_CATEGORIES:
@@ -867,6 +924,8 @@ def export_gonogo(folder: Path, result: GoNoGoAnalysis, cancel=None):
         group = result.groups[key]
         disp = group.display
         axis.axvline(0.0, color="#526778", ls="--", lw=0.9)
+        if use_spont:
+            axis.axhline(1.0, color="#c43e52", ls=":", lw=0.8)
         axis.grid(alpha=0.2)
         if disp.numbers:
             plot_average(axis, result.time_s, disp, color)

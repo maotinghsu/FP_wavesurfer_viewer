@@ -9,7 +9,16 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets as W
 import pyqtgraph as pg
 
-from .analysis_views import DarkBaselineSelector, _add_syringe_markers, _clear_plot_items, number
+from .analysis_views import (
+    DarkBaselineSelector,
+    PostFilterSelector,
+    SpontPeakConfigRow,
+    _add_spont_peak_markers,
+    _add_syringe_markers,
+    _clear_plot_items,
+    number,
+)
+from .epochs import signal_axis_label
 from .data import Recording
 from .infusion_bleach import (
     BASELINE_WINDOW_MODES,
@@ -412,6 +421,12 @@ class InfusionMultiPanel(W.QWidget):
         self._ttl_proc_rows.append((None, ttl_flags))
 
         proc_form.addRow("Syringe thresh", self.pulse_threshold_v)
+        self.post_filter_selector = PostFilterSelector(
+            filter_type=proc.post_filter,
+            cutoff_hz=proc.post_filter_hz,
+            order=proc.post_filter_order,
+        )
+        proc_form.addRow(self.post_filter_selector)
         self.dark_baseline_selector = DarkBaselineSelector(
             enabled=proc.dark_baseline_enabled,
             path=proc.dark_baseline_path,
@@ -514,6 +529,11 @@ class InfusionMultiPanel(W.QWidget):
 
         fit_form.addRow("Workflow", self.analysis_mode)
         fit_form.addRow("Model / Metric", self._pair_widget(self.model, self.signal))
+        self.spont_config = SpontPeakConfigRow(
+            p.spont_min_height_pct, p.spont_top_pct, p.spont_min_distance_s
+        )
+        self.spont_config.bind_signal(self.signal)
+        fit_form.addRow(self.spont_config)
 
         self._bleach_box = W.QWidget()
         bl_form = W.QFormLayout(self._bleach_box)
@@ -596,6 +616,8 @@ class InfusionMultiPanel(W.QWidget):
         for check in (self.ttl_subtract_dark, self.ttl_dual_led):
             check.toggled.connect(lambda *_: self._fit_param_changed())
         self.dark_baseline_selector.changed.connect(self._fit_param_changed)
+        self.post_filter_selector.changed.connect(self._fit_param_changed)
+        self.spont_config.changed.connect(self._fit_param_changed)
 
     @staticmethod
     def _pair_widget(left: W.QWidget, right: W.QWidget) -> W.QWidget:
@@ -981,6 +1003,9 @@ class InfusionMultiPanel(W.QWidget):
             dark_baseline_enabled=self.dark_baseline_selector.is_enabled(),
             dark_baseline_path=self.dark_baseline_selector.file_path(),
             dark_baseline_sweep=self.dark_baseline_selector.sweep_name(),
+            post_filter=self.post_filter_selector.filter_type(),
+            post_filter_hz=self.post_filter_selector.cutoff_hz(),
+            post_filter_order=self.post_filter_selector.order(),
         )
 
     def parameters(self) -> MultiInfusionParameters:
@@ -1010,6 +1035,9 @@ class InfusionMultiPanel(W.QWidget):
             baseline_rel_start_s=self.baseline_rel_start.value(),
             baseline_rel_end_s=self.baseline_rel_end.value(),
             control_align=self.control_align.currentData() or "sweep",
+            spont_min_height_pct=self.spont_config.values()[0],
+            spont_top_pct=self.spont_config.values()[1],
+            spont_min_distance_s=self.spont_config.values()[2],
         )
 
     def apply_loaded_dataset(
@@ -1049,6 +1077,11 @@ class InfusionMultiPanel(W.QWidget):
                 processing.dark_baseline_path,
                 processing.dark_baseline_sweep,
             )
+            self.post_filter_selector.set_values(
+                processing.post_filter,
+                processing.post_filter_hz,
+                processing.post_filter_order,
+            )
 
             self.analysis_mode.setCurrentIndex(max(0, self.analysis_mode.findData(params.analysis_mode)))
             self.model.setCurrentIndex(max(0, self.model.findData(params.model)))
@@ -1068,6 +1101,11 @@ class InfusionMultiPanel(W.QWidget):
             self.epoch_post.setValue(params.epoch_post_s)
             self.epoch_mode.setCurrentIndex(max(0, self.epoch_mode.findData(params.epoch_mode)))
             self.smooth.setValue(params.smooth_s)
+            self.spont_config.set_values(
+                params.spont_min_height_pct,
+                params.spont_top_pct,
+                params.spont_min_distance_s,
+            )
             self.within_subtract_check.setChecked(params.show_subtracted)
             self.across_subtract_check.setChecked(params.show_subtracted)
             self.show_mice_check.setChecked(params.show_individual_mice)
@@ -1531,8 +1569,15 @@ class InfusionMultiPanel(W.QWidget):
             return
 
         p = res.params
-        metric = "Z-score" if p.signal == "z" else "ΔF/F₀ (%)"
+        metric = signal_axis_label(p.signal)
         self.within_main_plot.setLabel("left", metric)
+        if p.signal == "spont_peak":
+            ref_line = pg.InfiniteLine(
+                pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)
+            )
+            ref_line.setZValue(-5)
+            self.within_main_plot.addItem(ref_line, ignoreBounds=True)
+            self._within_drug_curves.append(ref_line)
         use_sub = self.within_subtract_check.isChecked() and bool(res.mouse_subtracted_traces)
         traces_src = res.mouse_subtracted_traces if use_sub else res.mouse_drug_traces
 
@@ -1663,6 +1708,9 @@ class InfusionMultiPanel(W.QWidget):
             edge_regions[1].setRegion((b.duration_s - b.edge_margin_s - origin, b.duration_s - origin))
             edge_regions[1].show()
             _add_syringe_markers(plot, b.syringe_intervals, origin, marker_items)
+            if result.params.signal == "spont_peak" and b.spont_info is not None and b.spont_info.usable and len(b.spont_info.peak_times_s):
+                env_y = np.interp(b.spont_info.peak_times_s, b.time_s, b.envelope)
+                _add_spont_peak_markers(plot, b.spont_info, origin, env_y, marker_items, show_legend=True)
             plot.setLabel("left", "FP env", units=b.fp_units)
             if fit_y:
                 interior = (b.time_s >= b.edge_margin_s) & (b.time_s <= b.duration_s - b.edge_margin_s)
@@ -1724,8 +1772,15 @@ class InfusionMultiPanel(W.QWidget):
         self.across_main_plot.legend.clear()
 
         p = res.params
-        metric = "Z-score" if p.signal == "z" else "ΔF/F₀ (%)"
+        metric = signal_axis_label(p.signal)
         self.across_main_plot.setLabel("left", metric)
+        if p.signal == "spont_peak":
+            ref_line = pg.InfiniteLine(
+                pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)
+            )
+            ref_line.setZValue(-5)
+            self.across_main_plot.addItem(ref_line, ignoreBounds=True)
+            self._across_items.append(ref_line)
 
         use_sub = self.across_subtract_check.isChecked() and bool(res.subtracted_summaries)
         groups = res.subtracted_summaries if use_sub else res.drug_summaries

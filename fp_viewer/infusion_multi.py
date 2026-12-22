@@ -16,8 +16,11 @@ from .epochs import (
     DFF_FORMULA,
     MAX_TRIAL_SAMPLES,
     Average,
+    SpontaneousPeakInfo,
     average,
     epoch_grid,
+    sweep_spontaneous_peak_info,
+    validate_spont_params,
     zscore,
 )
 from .infusion_bleach import (
@@ -50,7 +53,15 @@ from .infusions import (
     load_infusion_sweep,
 )
 from .pipeline import dark_baseline_cache_key, resolve_dark_baseline
-from .processing import Cancelled, DarkBaselineInfo, Parameters, TTLDiagnostics, checkpoint
+from .processing import (
+    Cancelled,
+    DarkBaselineInfo,
+    Parameters,
+    TTLDiagnostics,
+    checkpoint,
+    post_filter_cache_key,
+    post_filter_description,
+)
 
 DRUG_PALETTE = (
     "#1c7585",  # teal (reserved for reference / vehicle when available)
@@ -205,6 +216,9 @@ class MultiInfusionParameters:
     baseline_rel_start_s: float = -600.0
     baseline_rel_end_s: float = 0.0
     control_align: str = "sweep"
+    spont_min_height_pct: float = 0.2
+    spont_top_pct: float = 10.0
+    spont_min_distance_s: float = 0.2
 
     def validate(self) -> None:
         if self.analysis_mode not in {k for k, _ in ANALYSIS_MODES}:
@@ -254,6 +268,7 @@ class MultiInfusionParameters:
             raise ValueError(f"Unknown control alignment mode: {self.control_align}")
         if self.trace_display not in {k for k, _ in TRACE_DISPLAY_MODES}:
             raise ValueError(f"Unknown trace display mode: {self.trace_display}")
+        validate_spont_params(self.spont_min_height_pct, self.spont_top_pct, self.spont_min_distance_s)
 
 
 class MultiSweepCache:
@@ -305,6 +320,7 @@ class MultiSweepCache:
             processing.processing_mode,
             mode_key,
             dark_baseline_cache_key(processing),
+            post_filter_cache_key(processing),
             processing.syringe_channel,
             processing.pulse_threshold_v,
         )
@@ -372,12 +388,24 @@ class EntryResult:
     epoch_z: Average | None = None
     ttl_info: TTLDiagnostics | None = None
     dark_baseline: DarkBaselineInfo | None = None
+    spont_norm: np.ndarray = field(default_factory=lambda: np.empty(0))
+    spont_status: str = ""
+    spont_info: SpontaneousPeakInfo | None = None
+    smoothed_spont: np.ndarray | None = None
 
     def display_values(self, signal: str) -> np.ndarray:
-        return self.z_score if signal == "z" else self.dff
+        if signal == "z":
+            return self.z_score
+        if signal == "spont_peak":
+            return self.spont_norm if len(self.spont_norm) else np.full(len(self.dff), np.nan, dtype=float)
+        return self.dff
 
     def smoothed_display(self, signal: str) -> np.ndarray | None:
-        return self.smoothed_z if signal == "z" else self.smoothed_dff
+        if signal == "z":
+            return self.smoothed_z
+        if signal == "spont_peak":
+            return self.smoothed_spont
+        return self.smoothed_dff
 
     def summary_tag(self) -> str:
         if self.status == "disabled":
@@ -418,12 +446,23 @@ class MouseDrugTrace:
     smoothed_z: np.ndarray | None
     filter_edge: np.ndarray
     warnings: list[str] = field(default_factory=list)
+    spont_norm: np.ndarray = field(default_factory=lambda: np.empty(0))
+    spont_status: str = ""
+    smoothed_spont: np.ndarray | None = None
 
     def display_values(self, signal: str) -> np.ndarray:
-        return self.z_score if signal == "z" else self.dff
+        if signal == "z":
+            return self.z_score
+        if signal == "spont_peak":
+            return self.spont_norm if len(self.spont_norm) else np.full(len(self.dff), np.nan, dtype=float)
+        return self.dff
 
     def smoothed_display(self, signal: str) -> np.ndarray | None:
-        return self.smoothed_z if signal == "z" else self.smoothed_dff
+        if signal == "z":
+            return self.smoothed_z
+        if signal == "spont_peak":
+            return self.smoothed_spont
+        return self.smoothed_dff
 
 
 @dataclass
@@ -447,15 +486,24 @@ class DrugGroupSummary:
     mouse_traces: dict[str, MouseDrugTrace]
     filter_edge: np.ndarray
     warnings: list[str] = field(default_factory=list)
+    mean_spont: np.ndarray = field(default_factory=lambda: np.empty(0))
+    sem_spont: np.ndarray = field(default_factory=lambda: np.empty(0))
+    n_spont: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
+    smoothed_mean_spont: np.ndarray | None = None
+    smoothed_sem_spont: np.ndarray | None = None
 
     def display_mean_sem(self, signal: str) -> tuple[np.ndarray, np.ndarray]:
         if signal == "z":
             return self.mean_z, self.sem_z
+        if signal == "spont_peak":
+            return self.mean_spont, self.sem_spont
         return self.mean_dff, self.sem_dff
 
     def smoothed_mean_sem(self, signal: str) -> tuple[np.ndarray | None, np.ndarray | None]:
         if signal == "z":
             return self.smoothed_mean_z, self.smoothed_sem_z
+        if signal == "spont_peak":
+            return self.smoothed_mean_spont, self.smoothed_sem_spont
         return self.smoothed_mean_dff, self.smoothed_sem_dff
 
 
@@ -497,6 +545,8 @@ class MultiInfusionResult:
                 "first_infusion_s": _json_float(er.first_infusion_s),
                 "syringe_intervals_s": er.syringe_intervals.tolist() if len(er.syringe_intervals) else [],
                 "z_status": er.z_status,
+                "spont_status": er.spont_status,
+                "spontaneous_peak_norm": er.spont_info.metadata() if er.spont_info is not None else None,
                 "warnings": list(er.warnings),
             }
             if er.bleach is not None:
@@ -577,6 +627,7 @@ class MultiInfusionResult:
             "drug_summaries": _summary_meta(self.drug_summaries),
             "subtracted_summaries": _summary_meta(self.subtracted_summaries),
             "dark_baseline": self.dark_baseline.metadata() if self.dark_baseline is not None else None,
+            "post_filter_description": post_filter_description(self.processing),
             "warnings": list(self.warnings),
         }
 
@@ -691,6 +742,9 @@ def _combine_mouse_entries(
             smoothed_z=er.smoothed_z.copy() if er.smoothed_z is not None else None,
             filter_edge=er.filter_edge.copy(),
             warnings=list(er.warnings),
+            spont_norm=er.spont_norm.copy() if len(er.spont_norm) else np.full(len(er.dff), np.nan, dtype=float),
+            spont_status=er.spont_status,
+            smoothed_spont=er.smoothed_spont.copy() if er.smoothed_spont is not None else None,
         )
 
     grid, rate, warn = _build_grid_from_traces(
@@ -725,6 +779,9 @@ def _combine_mouse_entries(
             smoothed_z=empty if params.smooth_s > 0.0 else None,
             filter_edge=np.empty(0, dtype=bool),
             warnings=warnings,
+            spont_norm=empty,
+            spont_status="unavailable",
+            smoothed_spont=empty if params.smooth_s > 0.0 else None,
         )
 
     dff_rows = [_interp_masked(grid, er.rel_time_s, er.dff) for er in group_entries]
@@ -738,6 +795,14 @@ def _combine_mouse_entries(
         mean_z = np.full(len(grid), np.nan, dtype=float)
         z_status = "zero_baseline_variance"
 
+    sp_rows = [_interp_masked(grid, er.rel_time_s, er.spont_norm) for er in group_entries if er.spont_status == "included" and len(er.spont_norm)]
+    if sp_rows:
+        mean_spont, _, _ = _nanmean_sem(sp_rows, len(grid))
+        spont_status = "included"
+    else:
+        mean_spont = np.full(len(grid), np.nan, dtype=float)
+        spont_status = "no_spontaneous_peaks"
+
     edge = np.zeros(len(grid), dtype=bool)
     for er in group_entries:
         edge |= _interp_edge_mask(grid, er.rel_time_s, er.filter_edge)
@@ -747,6 +812,10 @@ def _combine_mouse_entries(
         sm_z = smooth_trace(mean_z, rate, params.smooth_s)
     else:
         sm_z = np.full(len(grid), np.nan, dtype=float) if params.smooth_s > 0.0 else None
+    if spont_status == "included":
+        sm_spont = smooth_trace(mean_spont, rate, params.smooth_s)
+    else:
+        sm_spont = np.full(len(grid), np.nan, dtype=float) if params.smooth_s > 0.0 else None
 
     return MouseDrugTrace(
         mouse=mouse,
@@ -762,6 +831,9 @@ def _combine_mouse_entries(
         smoothed_z=sm_z,
         filter_edge=edge,
         warnings=warnings,
+        spont_norm=mean_spont,
+        spont_status=spont_status,
+        smoothed_spont=sm_spont,
     )
 
 
@@ -798,6 +870,9 @@ def _subtract_mouse_traces(
             smoothed_z=empty if params.smooth_s > 0.0 else None,
             filter_edge=np.empty(0, dtype=bool),
             warnings=warnings,
+            spont_norm=empty,
+            spont_status="unavailable",
+            smoothed_spont=empty if params.smooth_s > 0.0 else None,
         )
 
     t_dff = _interp_masked(grid, target.time_s, target.dff)
@@ -813,12 +888,25 @@ def _subtract_mouse_traces(
         diff_z = np.full(len(grid), np.nan, dtype=float)
         z_status = "zero_baseline_variance"
 
+    if target.spont_status == "included" and ref.spont_status == "included" and len(target.spont_norm) and len(ref.spont_norm):
+        t_sp = _interp_masked(grid, target.time_s, target.spont_norm)
+        r_sp = _interp_masked(grid, ref.time_s, ref.spont_norm)
+        diff_sp = t_sp - r_sp
+        spont_status = "included"
+    else:
+        diff_sp = np.full(len(grid), np.nan, dtype=float)
+        spont_status = "no_spontaneous_peaks"
+
     edge = _interp_edge_mask(grid, target.time_s, target.filter_edge) | _interp_edge_mask(grid, ref.time_s, ref.filter_edge)
     sm_dff = smooth_trace(diff_dff, rate, params.smooth_s)
     if z_status == "included":
         sm_z = smooth_trace(diff_z, rate, params.smooth_s)
     else:
         sm_z = np.full(len(grid), np.nan, dtype=float) if params.smooth_s > 0.0 else None
+    if spont_status == "included":
+        sm_sp = smooth_trace(diff_sp, rate, params.smooth_s)
+    else:
+        sm_sp = np.full(len(grid), np.nan, dtype=float) if params.smooth_s > 0.0 else None
 
     return MouseDrugTrace(
         mouse=target.mouse,
@@ -834,6 +922,9 @@ def _subtract_mouse_traces(
         smoothed_z=sm_z,
         filter_edge=edge,
         warnings=warnings,
+        spont_norm=diff_sp,
+        spont_status=spont_status,
+        smoothed_spont=sm_sp,
     )
 
 
@@ -917,8 +1008,10 @@ def _summarize_drug_group(
 
     dff_rows: list[np.ndarray] = []
     z_rows: list[np.ndarray] = []
+    sp_rows: list[np.ndarray] = []
     sm_dff_rows: list[np.ndarray] = []
     sm_z_rows: list[np.ndarray] = []
+    sm_sp_rows: list[np.ndarray] = []
     interp_traces: dict[str, MouseDrugTrace] = {}
     combined_edge = np.zeros(len(grid), dtype=bool)
 
@@ -932,6 +1025,11 @@ def _summarize_drug_group(
             z_rows.append(g_z)
         else:
             g_z = np.full(len(grid), np.nan, dtype=float)
+        if src.spont_status == "included" and len(src.spont_norm):
+            g_sp = _interp_masked(grid, src.time_s, src.spont_norm)
+            sp_rows.append(g_sp)
+        else:
+            g_sp = np.full(len(grid), np.nan, dtype=float)
 
         g_sm_dff = smooth_trace(g_dff, rate, params.smooth_s)
         if g_sm_dff is not None:
@@ -942,6 +1040,12 @@ def _summarize_drug_group(
                 sm_z_rows.append(g_sm_z)
         else:
             g_sm_z = np.full(len(grid), np.nan, dtype=float) if params.smooth_s > 0.0 else None
+        if src.spont_status == "included" and len(src.spont_norm):
+            g_sm_sp = smooth_trace(g_sp, rate, params.smooth_s)
+            if g_sm_sp is not None:
+                sm_sp_rows.append(g_sm_sp)
+        else:
+            g_sm_sp = np.full(len(grid), np.nan, dtype=float) if params.smooth_s > 0.0 else None
 
         m_edge = _interp_edge_mask(grid, src.time_s, src.filter_edge)
         combined_edge |= m_edge
@@ -959,16 +1063,21 @@ def _summarize_drug_group(
             smoothed_z=g_sm_z,
             filter_edge=m_edge,
             warnings=list(src.warnings),
+            spont_norm=g_sp,
+            spont_status=src.spont_status,
+            smoothed_spont=g_sm_sp,
         )
 
     mean_dff, sem_dff, n_dff = _nanmean_sem(dff_rows, len(grid))
     mean_z, sem_z, n_z = _nanmean_sem(z_rows, len(grid))
+    mean_sp, sem_sp, n_sp = _nanmean_sem(sp_rows, len(grid))
 
     if params.smooth_s > 0.0:
         sm_mean_dff, sm_sem_dff, _ = _nanmean_sem(sm_dff_rows, len(grid))
         sm_mean_z, sm_sem_z, _ = _nanmean_sem(sm_z_rows, len(grid))
+        sm_mean_sp, sm_sem_sp, _ = _nanmean_sem(sm_sp_rows, len(grid))
     else:
-        sm_mean_dff = sm_sem_dff = sm_mean_z = sm_sem_z = None
+        sm_mean_dff = sm_sem_dff = sm_mean_z = sm_sem_z = sm_mean_sp = sm_sem_sp = None
 
     return DrugGroupSummary(
         drug=drug,
@@ -990,6 +1099,11 @@ def _summarize_drug_group(
         mouse_traces=interp_traces,
         filter_edge=combined_edge,
         warnings=warnings,
+        mean_spont=mean_sp,
+        sem_spont=sem_sp,
+        n_spont=n_sp,
+        smoothed_mean_spont=sm_mean_sp,
+        smoothed_sem_spont=sm_sem_sp,
     )
 
 
@@ -1032,6 +1146,10 @@ def _bleach_entry_result(
         bleach=bleach_res,
         ttl_info=inf_sweep.fp.ttl_info,
         dark_baseline=inf_sweep.fp.dark_baseline,
+        spont_norm=bleach_res.spont_norm if bleach_res.spont_norm is not None else np.full(len(bleach_res.dff), np.nan, dtype=float),
+        spont_status=bleach_res.spont_status,
+        spont_info=bleach_res.spont_info,
+        smoothed_spont=bleach_res.smoothed_spont,
     )
 
 
@@ -1083,6 +1201,9 @@ def compute_multi_infusions(
         smooth_s=params.smooth_s,
         baseline_rel_start_s=params.baseline_rel_start_s,
         baseline_rel_end_s=params.baseline_rel_end_s,
+        spont_min_height_pct=params.spont_min_height_pct,
+        spont_top_pct=params.spont_top_pct,
+        spont_min_distance_s=params.spont_min_distance_s,
     )
 
     results_by_index: dict[int, EntryResult] = {}
@@ -1189,9 +1310,38 @@ def compute_multi_infusions(
                     sm_z = np.full(len(rel_grid), np.nan, dtype=float) if params.smooth_s > 0.0 else None
                 usable_edges = inf_sweep.intervals[inf_sweep.intervals[:, 0] > 0.0, 0] if len(inf_sweep.intervals) else np.empty(0)
                 first_inf = float(usable_edges[0]) if len(usable_edges) else None
+                if first_inf is not None and first_inf > inf_sweep.fp.edge_margin_s + 1.0:
+                    spont_info = sweep_spontaneous_peak_info(
+                        inf_sweep.fp,
+                        inf_sweep.duration,
+                        min_height_pct=params.spont_min_height_pct,
+                        top_pct=params.spont_top_pct,
+                        min_distance_s=params.spont_min_distance_s,
+                        baseline_window_s=(inf_sweep.fp.edge_margin_s, first_inf),
+                        cancel=cancel,
+                    )
+                else:
+                    spont_info = sweep_spontaneous_peak_info(
+                        inf_sweep.fp,
+                        inf_sweep.duration,
+                        min_height_pct=params.spont_min_height_pct,
+                        top_pct=params.spont_top_pct,
+                        min_distance_s=params.spont_min_distance_s,
+                        event_onsets_s=usable_edges,
+                        cancel=cancel,
+                    )
+                spont_status = spont_info.status
+                if spont_info.usable:
+                    spont_mean = dff_mean / float(spont_info.a_ref_pct)
+                    sm_spont = smooth_trace(spont_mean, inf_sweep.fp.output_hz, params.smooth_s)
+                else:
+                    spont_mean = np.full(len(rel_grid), np.nan, dtype=float)
+                    sm_spont = np.full(len(rel_grid), np.nan, dtype=float) if params.smooth_s > 0.0 else None
                 ep_warnings = list(inf_sweep.warnings)
                 if params.signal == "z" and z_status != "included":
                     ep_warnings.append("Pre-onset ΔF/F₀ variance is zero; Z-score is unavailable.")
+                if params.signal == "spont_peak" and spont_info.warnings:
+                    ep_warnings.extend(spont_info.warnings)
                 results_by_index[idx] = EntryResult(
                     entry=clean_entry,
                     status="included",
@@ -1218,6 +1368,10 @@ def compute_multi_infusions(
                     epoch_z=epoch_z,
                     ttl_info=inf_sweep.fp.ttl_info,
                     dark_baseline=inf_sweep.fp.dark_baseline,
+                    spont_norm=spont_mean,
+                    spont_status=spont_status,
+                    spont_info=spont_info,
+                    smoothed_spont=sm_spont,
                 )
         except Cancelled:
             raise

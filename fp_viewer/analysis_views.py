@@ -12,7 +12,13 @@ import pyqtgraph as pg
 
 from .channels import channel_label, read_channel_traces
 from .data import inspect_h5
-from .epochs import BASELINE_MODES
+from .epochs import (
+    BASELINE_MODES,
+    FP_SIGNALS,
+    SpontaneousPeakInfo,
+    signal_axis_label,
+    signal_short_label,
+)
 from .gonogo import (
     GONOGO_CATEGORIES,
     GONOGO_LAYOUT_MODES,
@@ -32,7 +38,7 @@ from .infusion_bleach import (BASELINE_WINDOW_MODES, BLEACH_MODELS, BLEACH_SIGNA
                               TIME_AXIS_MODES, InfusionBleachAnalysis, InfusionBleachComparison,
                               InfusionBleachComparisonParameters, InfusionBleachParameters)
 from .licks import LICK_GROUPS, LickAnalysis, LickParameters
-from .processing import Cancelled, DarkBaselineInfo, checkpoint
+from .processing import POST_FILTERS, Cancelled, DarkBaselineInfo, checkpoint, gaussian_sigma_s
 from .rewards import RewardAnalysis, RewardParameters
 from .tones import TONE_DURATION_S, TONE_GROUPS, ToneParameters
 
@@ -254,6 +260,230 @@ class DarkBaselineSelector(W.QWidget):
         self.changed.emit()
 
 
+class PostFilterSelector(W.QWidget):
+    """Compact selector for optional post-extraction Butterworth or Gaussian low-pass filtering."""
+    changed = QtCore.Signal()
+
+    def __init__(
+        self,
+        filter_type: str = "none",
+        cutoff_hz: float = 10.0,
+        order: int = 2,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._updating = False
+
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(3)
+
+        top = W.QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(4)
+        self.label = W.QLabel("Post LP")
+        self.filter_combo = W.QComboBox()
+        for key, label in POST_FILTERS:
+            self.filter_combo.addItem(label, key)
+        self.filter_combo.setToolTip(
+            "Optional zero-phase low-pass filter applied to the extracted FP envelope before bleaching and event analyses:\n"
+            "• None: keep extracted FP unchanged.\n"
+            "• Butterworth: maximally flat passband and sharp roll-off (-3 dB at cutoff); best general FP noise rejection.\n"
+            "• Gaussian: zero ringing / no pre-onset overshoot (-3 dB at cutoff); best for sharp transient onset shape."
+        )
+        self.filter_combo.currentIndexChanged.connect(self._on_changed)
+        top.addWidget(self.label)
+        top.addWidget(self.filter_combo, 1)
+        layout.addLayout(top)
+
+        self.params_row_widget = W.QWidget()
+        params_row = W.QHBoxLayout(self.params_row_widget)
+        params_row.setContentsMargins(0, 0, 0, 0)
+        params_row.setSpacing(4)
+
+        self.cutoff_spin = number(cutoff_hz, 0.05, 500.0, " Hz", 2)
+        self.cutoff_spin.setToolTip(
+            "Target -3 dB low-pass cutoff frequency (Hz). Must be below half the extracted FP sample rate (Nyquist)."
+        )
+        self.cutoff_spin.valueChanged.connect(self._on_changed)
+        params_row.addWidget(self.cutoff_spin, 1)
+
+        self.order_spin = W.QSpinBox()
+        self.order_spin.setRange(1, 8)
+        self.order_spin.setPrefix("ord ")
+        self.order_spin.setKeyboardTracking(False)
+        self.order_spin.setToolTip(
+            "Per-pass Butterworth filter order (1–8). Zero-phase sosfiltfilt doubles the effective order "
+            "(default 2 → effective 4th-order, 24 dB/oct)."
+        )
+        self.order_spin.valueChanged.connect(self._on_changed)
+        params_row.addWidget(self.order_spin)
+
+        self.sigma_label = W.QLabel()
+        self.sigma_label.setStyleSheet("color:#556b7a;font-size:11px;")
+        self.sigma_label.setToolTip(
+            "Equivalent time-domain Gaussian standard deviation σ = sqrt(ln 2) / (2π f_c)."
+        )
+        params_row.addWidget(self.sigma_label)
+
+        layout.addWidget(self.params_row_widget)
+        self.set_values(filter_type, cutoff_hz, order)
+
+    def filter_type(self) -> str:
+        data = self.filter_combo.currentData()
+        return str(data) if data else "none"
+
+    def cutoff_hz(self) -> float:
+        return float(self.cutoff_spin.value())
+
+    def order(self) -> int:
+        return int(self.order_spin.value())
+
+    def _sync_visibility(self) -> None:
+        ftype = self.filter_type()
+        self.params_row_widget.setVisible(ftype != "none")
+        self.order_spin.setVisible(ftype == "butterworth")
+        self.sigma_label.setVisible(ftype == "gaussian")
+        if ftype == "gaussian":
+            sigma_ms = gaussian_sigma_s(self.cutoff_spin.value()) * 1e3
+            self.sigma_label.setText(f"σ={sigma_ms:.1f} ms" if sigma_ms >= 10.0 else f"σ={sigma_ms:.2f} ms")
+
+    def set_values(self, filter_type: str, cutoff_hz: float, order: int = 2) -> None:
+        self._updating = True
+        try:
+            idx = self.filter_combo.findData(filter_type)
+            self.filter_combo.setCurrentIndex(max(0, idx))
+            self.cutoff_spin.setValue(float(cutoff_hz))
+            self.order_spin.setValue(int(order))
+            self._sync_visibility()
+        finally:
+            self._updating = False
+
+    def _on_changed(self, *_) -> None:
+        self._sync_visibility()
+        if not self._updating:
+            self.changed.emit()
+
+
+class SpontPeakConfigRow(W.QWidget):
+    """Compact conditional parameter bar for top-P% baseline spontaneous-peak normalization."""
+    changed = QtCore.Signal()
+
+    def __init__(
+        self,
+        min_height_pct: float = 0.2,
+        top_pct: float = 10.0,
+        min_distance_s: float = 0.2,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._updating = False
+        row = W.QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+
+        self.min_height = number(min_height_pct, 0.001, 100.0, " %", 2)
+        self.min_height.setMinimumWidth(58)
+        self.min_height.setToolTip("Minimum local baseline peak amplitude (% ΔF/F₀; default 0.2%).")
+
+        self.top_pct = number(top_pct, 1.0, 100.0, " %", 1)
+        self.top_pct.setMinimumWidth(54)
+        self.top_pct.setToolTip("Top percentage of baseline spontaneous peaks averaged to form A_spont (default 10%).")
+
+        self.min_distance = number(min_distance_s, 0.0, 60.0, " s", 2)
+        self.min_distance.setMinimumWidth(56)
+        self.min_distance.setToolTip(
+            "Minimum spacing between detected baseline peaks (s). Set 0 s for unfiltered local maxima."
+        )
+
+        for lbl, ctrl in (("Min ≥", self.min_height), ("Top", self.top_pct), ("Dist", self.min_distance)):
+            row.addWidget(W.QLabel(lbl))
+            row.addWidget(ctrl, 1)
+            ctrl.valueChanged.connect(self._on_changed)
+
+    def values(self) -> tuple[float, float, float]:
+        return (
+            float(self.min_height.value()),
+            float(self.top_pct.value()),
+            float(self.min_distance.value()),
+        )
+
+    def set_values(self, min_height_pct: float, top_pct: float, min_distance_s: float) -> None:
+        self._updating = True
+        try:
+            self.min_height.setValue(float(min_height_pct))
+            self.top_pct.setValue(float(top_pct))
+            self.min_distance.setValue(float(min_distance_s))
+        finally:
+            self._updating = False
+
+    def bind_signal(self, combo: W.QComboBox) -> None:
+        def _sync(*_):
+            self.setVisible(combo.currentData() == "spont_peak")
+
+        _sync()
+        combo.currentIndexChanged.connect(_sync)
+
+    def _on_changed(self, *_) -> None:
+        if not self._updating:
+            self.changed.emit()
+
+
+def _add_spont_peak_markers(
+    plot: pg.PlotItem,
+    info: SpontaneousPeakInfo | None,
+    origin_s: float,
+    y_all: np.ndarray | None,
+    items: list[tuple[pg.PlotItem, object]],
+    *,
+    show_legend: bool = True,
+    ref_line_y: float | None = None,
+) -> None:
+    """Overlay detected baseline spontaneous peaks and highlighted top-P% markers on `plot`."""
+    if ref_line_y is not None:
+        ref_line = pg.InfiniteLine(
+            pos=float(ref_line_y),
+            angle=0,
+            pen=pg.mkPen("#c43e52", width=1.1, style=QtCore.Qt.PenStyle.DotLine),
+        )
+        ref_line.setZValue(-5)
+        plot.addItem(ref_line, ignoreBounds=True)
+        items.append((plot, ref_line))
+    if info is None or not info.usable or y_all is None or not len(info.peak_times_s):
+        return
+    x_all = info.peak_times_s - float(origin_s)
+    top = info.top_mask
+    other = ~top
+    if np.any(other):
+        other_scatter = pg.ScatterPlotItem(
+            x=x_all[other],
+            y=y_all[other],
+            size=4.5,
+            brush=pg.mkBrush(130, 145, 160, 125),
+            pen=pg.mkPen(None),
+        )
+        other_scatter.setZValue(6)
+        plot.addItem(other_scatter)
+        items.append((plot, other_scatter))
+    if np.any(top):
+        top_scatter = pg.ScatterPlotItem(
+            x=x_all[top],
+            y=y_all[top],
+            size=7.5,
+            brush=pg.mkBrush("#d93848"),
+            pen=pg.mkPen("#ffffff", width=0.9),
+            symbol="o",
+        )
+        top_scatter.setZValue(7)
+        plot.addItem(top_scatter)
+        items.append((plot, top_scatter))
+        if show_legend and plot.legend is not None:
+            plot.legend.addItem(
+                top_scatter,
+                f"Top {info.top_pct:g}% peaks ({info.n_top_peaks}/{info.n_peaks}, A_spont={info.a_ref_pct:.3g}%)",
+            )
+
+
 class RewardPanel(W.QWidget):
     requested = QtCore.Signal()
     changed = QtCore.Signal()
@@ -271,9 +501,14 @@ class RewardPanel(W.QWidget):
             self.source.addItem(label, value)
         self.source.setCurrentIndex(self.source.findData(params.source))
         self.signal = W.QComboBox()
-        for label, value in (("ΔF/F₀ (%)", "dff"), ("Z-score", "z")):
+        for value, label in FP_SIGNALS:
             self.signal.addItem(label, value)
-        self.signal.setCurrentIndex(self.signal.findData(params.signal))
+        self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
+        self.spont_config = SpontPeakConfigRow(
+            params.spont_min_height_pct, params.spont_top_pct, params.spont_min_distance_s
+        )
+        self.spont_config.bind_signal(self.signal)
+        self.spont_config.changed.connect(self.changed.emit)
         self.fp_color = W.QComboBox()
         self.fp_color.addItem("Red", "red")
         self.fp_color.addItem("Green", "green")
@@ -303,6 +538,7 @@ class RewardPanel(W.QWidget):
         self.apply_button = W.QPushButton("Update reward analysis")
         self.apply_button.clicked.connect(self.requested.emit)
         form.addWidget(self.apply_button, 3, 2, 1, 2)
+        form.addWidget(self.spont_config, 4, 0, 1, 4)
         layout.addWidget(self.controls)
         self.summary = W.QLabel("Load a recording to calculate reward-triggered responses.")
         self.summary.setWordWrap(True)
@@ -319,6 +555,12 @@ class RewardPanel(W.QWidget):
             plot.addItem(pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen("#a64a40", style=QtCore.Qt.PenStyle.DashLine)))
             plot.getAxis("bottom").enableAutoSIPrefix(False)
         self.fp_plot.setLabel("left", "ΔF/F₀ (%)")
+        self.spont_ref_line = pg.InfiniteLine(
+            pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)
+        )
+        self.spont_ref_line.setZValue(-5)
+        self.spont_ref_line.hide()
+        self.fp_plot.addItem(self.spont_ref_line, ignoreBounds=True)
         self.lick_plot.setLabel("left", "First licks", units="count")
         self.lick_plot.setLabel("bottom", "Time from reward", units="s")
         self.mean_curve = self.fp_plot.plot(pen=pg.mkPen("#147e88", width=2))
@@ -336,9 +578,11 @@ class RewardPanel(W.QWidget):
             control.valueChanged.connect(lambda *_: self.changed.emit())
 
     def parameters(self) -> RewardParameters:
+        min_h, top_p, dist_s = self.spont_config.values()
         result = RewardParameters(self.source.currentData(), self.signal.currentData(),
                                   self.pre.value(), self.post.value(), self.threshold.value(), self.bin_width.value(),
-                                  self.fp_color.currentData(), self.baseline_mode.currentData())
+                                  self.fp_color.currentData(), self.baseline_mode.currentData(),
+                                  spont_min_height_pct=min_h, spont_top_pct=top_p, spont_min_distance_s=dist_s)
         result.validate()
         return result
 
@@ -353,6 +597,7 @@ class RewardPanel(W.QWidget):
     def clear(self, message="Load a recording to calculate reward-triggered responses."):
         for curve in (self.mean_curve, self.lower, self.upper):
             curve.setData([], [])
+        self.spont_ref_line.hide()
         self.bars.setOpts(x=[], height=[], width=.2)
         self.fp_plot.setTitle("Reward-aligned FP")
         self.lick_plot.setTitle("First-lick latency histogram")
@@ -370,8 +615,9 @@ class RewardPanel(W.QWidget):
         no_lick = sum(t["lick_status"].startswith("no_lick") for t in result.trials)
         qc_excl_lick = sum(t["lick_status"] == "qc_excluded" for t in result.trials)
         missing = total - detected - no_lick - qc_excl_lick
-        signal_label = "FP z-score" if result.z is not None else "ΔF/F₀ (%)"
+        signal_label = signal_axis_label(result.params.signal)
         self.fp_plot.setLabel("left", signal_label)
+        self.spont_ref_line.setVisible(result.params.signal == "spont_peak")
         self.fp_plot.setTitle(f"{result.params.fp_color.capitalize()} {signal_label} ± SEM · {included}/{total} trials")
         lick_parts = [f"{detected} detected", f"{no_lick} no lick"]
         if qc_excl_lick:
@@ -387,7 +633,8 @@ class RewardPanel(W.QWidget):
             for t in result.trials
         )
         qc_note = f" ({qc_excl_fp} by QC)." if qc_excl_fp else "."
-        self.summary.setText(f"{result.source_label}. {total - included} FP trials excluded{qc_note} " + result.message)
+        spont_note = f" {result.spont_info.short_summary()}." if result.spont_info is not None else ""
+        self.summary.setText(f"{result.source_label}. {total - included} FP trials excluded{qc_note}{spont_note} " + result.message)
         self.summary.setToolTip(exclusion_summary(result.trials, result.z is not None))
 
 
@@ -410,10 +657,15 @@ class LickPanel(W.QWidget):
         self.post = number(params.post_s, .01, 3600, " s")
         self.quiet = number(params.quiet_s, .01, 3600, " s")
         self.signal = W.QComboBox()
-        for label, value in (("ΔF/F₀ (%)", "dff"), ("Z-score", "z")):
+        for value, label in FP_SIGNALS:
             self.signal.addItem(label, value)
         self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
         self.signal.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        self.spont_config = SpontPeakConfigRow(
+            params.spont_min_height_pct, params.spont_top_pct, params.spont_min_distance_s
+        )
+        self.spont_config.bind_signal(self.signal)
+        self.spont_config.changed.connect(self.changed.emit)
         for control in (self.pre, self.post, self.quiet):
             control.setMinimumWidth(62)
             control.valueChanged.connect(lambda *_: self.changed.emit())
@@ -428,7 +680,8 @@ class LickPanel(W.QWidget):
         self.apply_button = W.QPushButton("Update lick")
         self.apply_button.setToolTip("Recalculate lick-aligned FP averages")
         self.apply_button.clicked.connect(self.requested.emit)
-        form.addWidget(self.apply_button, 2, 0, 1, 4)
+        form.addWidget(self.spont_config, 2, 0, 1, 4)
+        form.addWidget(self.apply_button, 3, 0, 1, 4)
         for col in (1, 3):
             form.setColumnStretch(col, 1)
         layout.addWidget(self.controls)
@@ -439,7 +692,7 @@ class LickPanel(W.QWidget):
         self.graphics.setBackground("w")
         self.graphics.setMinimumHeight(180)
         layout.addWidget(self.graphics, 1)
-        self.plots, self.curves, self.bands = {}, {}, {}
+        self.plots, self.curves, self.bands, self.spont_ref_lines = {}, {}, {}, {}
         for row, (key, _, color) in enumerate(LICK_GROUPS):
             plot = self.graphics.addPlot(row=row, col=0)
             plot.showGrid(x=True, y=True, alpha=.18)
@@ -447,6 +700,11 @@ class LickPanel(W.QWidget):
             plot.getAxis("left").enableAutoSIPrefix(False)
             plot.getAxis("left").setWidth(52)
             plot.addItem(pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen("#a64a40", style=QtCore.Qt.PenStyle.DashLine)))
+            ref_line = pg.InfiniteLine(pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine))
+            ref_line.setZValue(-5)
+            ref_line.hide()
+            plot.addItem(ref_line, ignoreBounds=True)
+            self.spont_ref_lines[key] = ref_line
             plot.setLabel("left", "ΔF/F₀ (%)")
             mean = plot.plot(pen=pg.mkPen(color, width=2))
             lower = plot.plot(pen=pg.mkPen((0, 0, 0, 0)))
@@ -462,19 +720,24 @@ class LickPanel(W.QWidget):
         self.clear()
 
     def parameters(self) -> LickParameters:
-        return LickParameters(self.pre.value(), self.post.value(), self.quiet.value(), self.signal.currentData())
+        min_h, top_p, dist_s = self.spont_config.values()
+        return LickParameters(
+            self.pre.value(), self.post.value(), self.quiet.value(), self.signal.currentData(),
+            spont_min_height_pct=min_h, spont_top_pct=top_p, spont_min_distance_s=dist_s,
+        )
 
     def clear(self, message="Load a recording to calculate lick-aligned FP."):
         for key, title, _ in LICK_GROUPS:
             for curve in self.curves[key]:
                 curve.setData([], [])
+            self.spont_ref_lines[key].hide()
             self.plots[key].setTitle(title)
             self.plots[key].setYRange(-1, 1, padding=0)
         self.summary.setText(message)
 
     def display(self, result: LickAnalysis):
         messages = []
-        signal = "FP z-score" if result.params.signal == "z" else "ΔF/F₀ (%)"
+        signal = signal_axis_label(result.params.signal)
         for key, title, _ in LICK_GROUPS:
             group = result.groups[key]
             display = group.display
@@ -483,6 +746,7 @@ class LickPanel(W.QWidget):
                 curve.setData(result.time_s, data, connect="finite")
             n, detected = len(display.numbers), group.detected
             self.plots[key].setLabel("left", signal)
+            self.spont_ref_lines[key].setVisible(result.params.signal == "spont_peak")
             self.plots[key].setTitle(f"{title} · {n}/{detected} events included")
             if n:
                 self.plots[key].enableAutoRange(axis="y", enable=True)
@@ -505,6 +769,8 @@ class LickPanel(W.QWidget):
         ]
         if qc_excl:
             parts.append(f"{qc_excl} excluded by QC.")
+        if result.spont_info is not None:
+            parts.append(f"{result.spont_info.short_summary()}.")
         parts.extend(messages)
         self.summary.setText(" ".join(parts))
         self.summary.setToolTip("\n".join(exclusion_summary(group.events, group.z is not None)
@@ -528,9 +794,14 @@ class TonePanel(W.QWidget):
         self.color.addItem("Green", "green")
         self.color.setCurrentIndex(self.color.findData(params.fp_color))
         self.signal = W.QComboBox()
-        for label, value in (("ΔF/F₀ (%)", "dff"), ("Z-score", "z")):
+        for value, label in FP_SIGNALS:
             self.signal.addItem(label, value)
         self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
+        self.spont_config = SpontPeakConfigRow(
+            params.spont_min_height_pct, params.spont_top_pct, params.spont_min_distance_s
+        )
+        self.spont_config.bind_signal(self.signal)
+        self.spont_config.changed.connect(self.changed.emit)
         self.baseline_mode = W.QComboBox()
         self.baseline_mode.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.baseline_mode.setMinimumContentsLength(8)
@@ -554,6 +825,7 @@ class TonePanel(W.QWidget):
         form.addWidget(W.QLabel("Baseline"), 1, 2)
         form.addWidget(self.baseline_mode, 1, 3)
         form.addWidget(self.apply_button, 1, 4, 1, 2)
+        form.addWidget(self.spont_config, 2, 0, 1, 6)
         for col in (1, 3, 5):
             form.setColumnStretch(col, 1)
         layout.addWidget(self.controls)
@@ -564,11 +836,16 @@ class TonePanel(W.QWidget):
         self.graphics.setBackground("w")
         self.graphics.setMinimumHeight(200)
         layout.addWidget(self.graphics, 1)
-        self.plots, self.curves = {}, {}
+        self.plots, self.curves, self.spont_ref_lines = {}, {}, {}
         for index, (sid, _, color) in enumerate(TONE_GROUPS):
             plot = self.graphics.addPlot(row=index, col=0)
             plot.showGrid(x=True, y=True, alpha=.18)
             plot.setLabel("left", "ΔF/F₀ (%)")
+            ref_line = pg.InfiniteLine(pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine))
+            ref_line.setZValue(-5)
+            ref_line.hide()
+            plot.addItem(ref_line, ignoreBounds=True)
+            self.spont_ref_lines[sid] = ref_line
             plot.getAxis("left").setWidth(60)
             plot.getAxis("left").enableAutoSIPrefix(False)
             plot.getAxis("bottom").enableAutoSIPrefix(False)
@@ -591,8 +868,10 @@ class TonePanel(W.QWidget):
         self.clear()
 
     def parameters(self) -> ToneParameters:
+        min_h, top_p, dist_s = self.spont_config.values()
         return ToneParameters(self.pre.value(), self.post.value(), self.color.currentData(),
-                              self.baseline_mode.currentData(), self.signal.currentData())
+                              self.baseline_mode.currentData(), self.signal.currentData(),
+                              spont_min_height_pct=min_h, spont_top_pct=top_p, spont_min_distance_s=dist_s)
 
     def set_sweep_bleach_active(self, active: bool) -> None:
         self.baseline_mode.setEnabled(not active)
@@ -609,13 +888,14 @@ class TonePanel(W.QWidget):
         next(iter(self.plots.values())).setYRange(-1, 1, padding=0)
         for sid, label, _ in TONE_GROUPS:
             self.plots[sid].setTitle(f"{label} · Sound ID {sid}")
+            self.spont_ref_lines[sid].hide()
             for curve in self.curves[sid]:
                 curve.setData([], [])
 
     def display(self, result):
         self.result = result
         use_z = result.z_groups is not None
-        signal_label = "FP z-score" if use_z else "ΔF/F₀ (%)"
+        signal_label = signal_axis_label(result.params.signal)
         exclusions = []
         limits = [0.]
         for sid, label, _ in TONE_GROUPS:
@@ -629,6 +909,7 @@ class TonePanel(W.QWidget):
                     limits.extend((finite.min(), finite.max()))
             plot = self.plots[sid]
             plot.setLabel("left", signal_label)
+            self.spont_ref_lines[sid].setVisible(result.params.signal == "spont_peak")
             plot.setTitle(f"{label} · Sound ID {sid} · {len(group.numbers)}/{len(rows)} trials included")
             excluded = exclusion_summary(rows, use_z)
             if excluded:
@@ -640,7 +921,8 @@ class TonePanel(W.QWidget):
             first.setYRange(low, high, padding=.06)
         else:
             first.setYRange(-1, 1, padding=0)
-        self.summary.setText(f"{result.params.fp_color.capitalize()} {signal_label} mean ± SEM · Shading marks 5 s of tone playback. "
+        spont_note = f" {result.spont_info.short_summary()}." if result.spont_info is not None else ""
+        self.summary.setText(f"{result.params.fp_color.capitalize()} {signal_label} mean ± SEM · Shading marks 5 s of tone playback.{spont_note} "
                              + result.message)
         self.summary.setToolTip("\n".join(exclusions))
 
@@ -776,6 +1058,11 @@ def _populate_bleach_controls(panel, params, apply_text: str):
 
     panel.apply_button = W.QPushButton(apply_text)
     panel.apply_button.clicked.connect(panel.requested.emit)
+    panel.spont_config = SpontPeakConfigRow(
+        params.spont_min_height_pct, params.spont_top_pct, params.spont_min_distance_s
+    )
+    panel.spont_config.bind_signal(panel.signal)
+    panel.spont_config.changed.connect(panel.changed.emit)
 
     for col, (label, widget) in enumerate((("Model", panel.model), ("FP", panel.color), ("Display", panel.signal))):
         form.addWidget(W.QLabel(label), 0, col * 2)
@@ -791,6 +1078,7 @@ def _populate_bleach_controls(panel, params, apply_text: str):
     form.addWidget(W.QLabel("Smooth"), 2, 2)
     form.addWidget(panel.smooth, 2, 3)
     form.addWidget(panel.apply_button, 2, 4, 1, 2)
+    form.addWidget(panel.spont_config, 3, 0, 1, 6)
     for col in (1, 3, 5):
         form.setColumnStretch(col, 1)
 
@@ -929,6 +1217,7 @@ class InfusionBleachComparisonPanel(W.QWidget):
         self.clear()
 
     def parameters(self) -> InfusionBleachComparisonParameters:
+        min_h, top_p, dist_s = self.spont_config.values()
         params = InfusionBleachComparisonParameters(
             model=self.model.currentData(),
             baseline_window=self.baseline_window.currentData(),
@@ -941,6 +1230,9 @@ class InfusionBleachComparisonPanel(W.QWidget):
             show_difference=self.show_difference.isChecked(),
             baseline_rel_start_s=self.baseline_rel_start.value(),
             baseline_rel_end_s=self.baseline_rel_end.value(),
+            spont_min_height_pct=min_h,
+            spont_top_pct=top_p,
+            spont_min_distance_s=dist_s,
         )
         params.validate()
         return params
@@ -1023,7 +1315,7 @@ class InfusionBleachComparisonPanel(W.QWidget):
         res = self.result
         if res is None:
             return
-        metric_name = "Z-score" if res.params.signal == "z" else "ΔF/F₀ (%)"
+        metric_name = signal_axis_label(res.params.signal)
         self.corrected_plot.setLabel("left", metric_name)
         xlabel = "Time from 1st infusion" if res.time_axis_effective == "infusion" else "WaveSurfer time"
         self.fit_plot.setLabel("bottom", xlabel, units="s")
@@ -1471,6 +1763,7 @@ class InfusionBleachPanel(W.QWidget):
         self.time_origin_s = 0.0
         self.current_time = 0.0
         self._syringe_items: list[tuple[pg.PlotItem, object]] = []
+        self._peak_items: list[tuple[pg.PlotItem, object]] = []
 
         layout = W.QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -1554,6 +1847,7 @@ class InfusionBleachPanel(W.QWidget):
         self.clear()
 
     def parameters(self) -> InfusionBleachParameters:
+        min_h, top_p, dist_s = self.spont_config.values()
         params = InfusionBleachParameters(
             model=self.model.currentData(),
             baseline_window=self.baseline_window.currentData(),
@@ -1565,6 +1859,9 @@ class InfusionBleachPanel(W.QWidget):
             smooth_s=self.smooth.value(),
             baseline_rel_start_s=self.baseline_rel_start.value(),
             baseline_rel_end_s=self.baseline_rel_end.value(),
+            spont_min_height_pct=min_h,
+            spont_top_pct=top_p,
+            spont_min_distance_s=dist_s,
         )
         params.validate()
         return params
@@ -1579,6 +1876,7 @@ class InfusionBleachPanel(W.QWidget):
             region.setRegion((0, 0))
             region.hide()
         _clear_plot_items(self._syringe_items)
+        _clear_plot_items(self._peak_items)
         self.corrected_plot.legend.clear()
         self.corrected_plot.legend.addItem(self.corrected_raw_curve, "Trace")
         self.summary.setText(message)
@@ -1591,9 +1889,13 @@ class InfusionBleachPanel(W.QWidget):
         x = result.time_s - result.time_origin_s
         display = result.display_values
         smoothed = result.smoothed_display
-        metric_name = "Z-score" if result.params.signal == "z" else "ΔF/F₀ (%)"
+        metric_name = signal_short_label(result.params.signal)
         mode = self.trace_mode.currentData() or "smoothed"
         self.corrected_plot.legend.clear()
+        _clear_plot_items(self._peak_items)
+        self.fit_plot.legend.clear()
+        self.fit_plot.legend.addItem(self.envelope_curve, "Envelope")
+        self.fit_plot.legend.addItem(self.f0_curve, "Fitted F₀")
         if smoothed is not None and mode == "both":
             self.corrected_raw_curve.setPen(pg.mkPen((20, 126, 136, 90), width=1))
             self.corrected_raw_curve.setData(x, display, connect="finite")
@@ -1610,6 +1912,23 @@ class InfusionBleachPanel(W.QWidget):
             self.corrected_smooth_curve.setData([], [])
             label = f"{metric_name} (before smoothing)" if smoothed is not None else metric_name
             self.corrected_plot.legend.addItem(self.corrected_raw_curve, label)
+        if result.params.signal == "spont_peak":
+            sp = result.spont_info
+            if sp is not None and sp.usable and len(sp.peak_times_s):
+                env_y = np.interp(sp.peak_times_s, result.time_s, result.envelope)
+                _add_spont_peak_markers(
+                    self.fit_plot, sp, result.time_origin_s, env_y, self._peak_items, show_legend=True
+                )
+                norm_y = sp.peak_values_pct / float(sp.a_ref_pct)
+                _add_spont_peak_markers(
+                    self.corrected_plot, sp, result.time_origin_s, norm_y, self._peak_items,
+                    show_legend=True, ref_line_y=1.0,
+                )
+            else:
+                _add_spont_peak_markers(
+                    self.corrected_plot, None, result.time_origin_s, None, self._peak_items,
+                    show_legend=False, ref_line_y=1.0,
+                )
         if fit_y:
             mask = _interior_mask(result)
             corr_entries = []
@@ -1628,7 +1947,7 @@ class InfusionBleachPanel(W.QWidget):
         self.envelope_curve.setData(x, result.envelope, connect="finite")
         self.f0_curve.setData(x, result.predicted_f0, connect="finite")
 
-        metric_name = "Z-score" if result.params.signal == "z" else "ΔF/F₀ (%)"
+        metric_name = signal_axis_label(result.params.signal)
         self.trace_mode.setEnabled(result.smoothed_display is not None)
         self._update_corrected_view(fit_y=False)
 
@@ -1654,9 +1973,14 @@ class InfusionBleachPanel(W.QWidget):
             _add_syringe_markers(plot, result.syringe_intervals, origin, self._syringe_items)
 
         r2_text = f"{result.fit_r2:.4f}" if np.isfinite(result.fit_r2) else "n/a"
+        spont_part = (
+            f" · {result.spont_info.short_summary()}"
+            if (result.params.signal == "spont_peak" and result.spont_info is not None)
+            else ""
+        )
         header = (
             f"Baseline [{result.fit_start_s:.2f}, {result.fit_end_s:.2f}) s ({result.fit_samples:,} samples) · "
-            f"{result.parameter_summary()} · RMSE={result.fit_rmse:.4g}, R²={r2_text}"
+            f"{result.parameter_summary()} · RMSE={result.fit_rmse:.4g}, R²={r2_text}{spont_part}"
         )
         self.summary.setText(header + (f"\n{result.message}" if result.message else ""))
         self.summary.setToolTip(
@@ -1736,9 +2060,14 @@ class SweepMultiInfusionPanel(W.QWidget):
         self.color.setCurrentIndex(max(0, self.color.findData(params.fp_color)))
 
         self.signal = W.QComboBox()
-        for label, value in (("ΔF/F₀ (%)", "dff"), ("Z-score", "z")):
+        for value, label in FP_SIGNALS:
             self.signal.addItem(label, value)
         self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
+        self.spont_config = SpontPeakConfigRow(
+            params.spont_min_height_pct, params.spont_top_pct, params.spont_min_distance_s
+        )
+        self.spont_config.bind_signal(self.signal)
+        self.spont_config.changed.connect(self.changed.emit)
 
         self.baseline_mode = W.QComboBox()
         self.baseline_mode.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -1777,6 +2106,7 @@ class SweepMultiInfusionPanel(W.QWidget):
         form.addWidget(self.smooth, 1, 3)
         form.addWidget(self.allow_overlap, 1, 4, 1, 2)
         form.addWidget(self.apply_button, 1, 6, 1, 2)
+        form.addWidget(self.spont_config, 2, 0, 1, 8)
         for col in (1, 3, 5, 7):
             form.setColumnStretch(col, 1)
 
@@ -1904,6 +2234,12 @@ class SweepMultiInfusionPanel(W.QWidget):
         self.band = pg.FillBetweenItem(self.lower, self.upper, brush=(20, 126, 136, 45))
         self.band.setZValue(3)
         self.mean_plot.addItem(self.band)
+        self.spont_ref_line = pg.InfiniteLine(
+            pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)
+        )
+        self.spont_ref_line.setZValue(-5)
+        self.spont_ref_line.hide()
+        self.mean_plot.addItem(self.spont_ref_line, ignoreBounds=True)
 
         self.envelope = self.fit_plot.plot(name="Envelope", pen=pg.mkPen("#425969", width=1.1))
         self.f0 = self.fit_plot.plot(name="Fitted F₀", pen=pg.mkPen("#c86d1f", width=2.0))
@@ -1915,6 +2251,7 @@ class SweepMultiInfusionPanel(W.QWidget):
         self.clear()
 
     def parameters(self) -> SweepMultiInfusionParameters:
+        min_h, top_p, dist_s = self.spont_config.values()
         params = SweepMultiInfusionParameters(
             pre_s=self.pre.value(),
             post_s=self.post.value(),
@@ -1925,6 +2262,9 @@ class SweepMultiInfusionPanel(W.QWidget):
             smooth_s=self.smooth.value(),
             show_individual=self.show_individual.isChecked(),
             trace_display=self.trace_mode.currentData() or "smoothed",
+            spont_min_height_pct=min_h,
+            spont_top_pct=top_p,
+            spont_min_distance_s=dist_s,
         )
         params.validate()
         return params
@@ -1947,6 +2287,7 @@ class SweepMultiInfusionPanel(W.QWidget):
         self._inspected_onset_s = None
         self.trace_mode.setEnabled(False)
         self._clear_individual_curves()
+        self.spont_ref_line.hide()
         for curve in (self.raw_mean_curve, self.mean_curve, self.lower, self.upper, self.envelope, self.f0):
             curve.setData([], [])
         for region in (self.mean_baseline_region, self.fit_baseline_region, self.fit_pulse_region):
@@ -1997,8 +2338,8 @@ class SweepMultiInfusionPanel(W.QWidget):
         self._update_mean_view(fit_y=False)
         self._inspect(fit_y=False)
 
-        use_z = result.z is not None
-        metric = "FP z-score" if use_z else "ΔF/F₀ (%)"
+        use_z = result.params.signal == "z"
+        metric = signal_axis_label(result.params.signal)
         included = len(result.display.numbers)
         detected = sum(1 for row in result.events if row["onset_s"] > 0.0)
         bleach_note = (
@@ -2006,9 +2347,10 @@ class SweepMultiInfusionPanel(W.QWidget):
             if result.sweep_bleach_detrend
             else dict((k, lbl) for k, lbl, _ in INFUSION_BASELINE_MODES).get(result.effective_baseline_mode, result.effective_baseline_mode)
         )
+        spont_note = f" · {result.spont_info.short_summary()}" if result.spont_info is not None else ""
         header = (
             f"{result.params.fp_color.capitalize()} {metric} ± SEM · {included}/{detected} infusions · "
-            f"Baseline [−{result.params.pre_s:g}, 0) s, Recording [0, +{result.params.post_s:g}] s · {bleach_note}"
+            f"Baseline [−{result.params.pre_s:g}, 0) s, Recording [0, +{result.params.post_s:g}] s · {bleach_note}{spont_note}"
         )
         self.summary.setText(header + (f"\n{result.message}" if result.message else ""))
         excl = exclusion_summary(result.events, use_z)
@@ -2025,8 +2367,8 @@ class SweepMultiInfusionPanel(W.QWidget):
         res = self.result
         if res is None:
             return
-        use_z = res.z is not None
-        metric = "FP z-score" if use_z else "ΔF/F₀ (%)"
+        metric = signal_axis_label(res.params.signal)
+        self.spont_ref_line.setVisible(res.params.signal == "spont_peak")
         raw_avg = res.display
         sm_avg = res.smoothed_display
         mode = self.trace_mode.currentData() or "smoothed"
@@ -2163,6 +2505,22 @@ class SweepMultiInfusionPanel(W.QWidget):
                 marker.setZValue(-8)
                 self.fit_plot.addItem(marker, ignoreBounds=True)
                 self._neighbor_items.append((self.fit_plot, marker))
+
+        if res.params.signal == "spont_peak" and res.spont_info is not None and res.spont_info.usable and len(res.spont_info.peak_times_s):
+            rel_pk = res.spont_info.peak_times_s - onset
+            in_win = (rel_pk >= -res.params.pre_s) & (rel_pk <= res.params.post_s)
+            if np.any(in_win) and len(times):
+                pk_t = res.spont_info.peak_times_s[in_win]
+                pk_v = res.spont_info.peak_values_pct[in_win]
+                pk_top = res.spont_info.top_mask[in_win]
+                sub_info = replace(
+                    res.spont_info,
+                    peak_times_s=pk_t,
+                    peak_values_pct=pk_v,
+                    top_mask=pk_top,
+                )
+                pk_y = np.interp(pk_t - onset, times, env)
+                _add_spont_peak_markers(self.fit_plot, sub_info, onset, pk_y, self._neighbor_items, show_legend=True)
 
         self.fit_plot.setLabel("left", "Detrended FP" if res.sweep_bleach_detrend else "FP", units=res.fp_units)
         status = (row.get("z_status", row["fp_status"]) if res.z is not None else row["fp_status"]).replace("_", " ")
@@ -2770,7 +3128,7 @@ class GoNoGoPanel(W.QWidget):
         self.color.setCurrentIndex(max(0, self.color.findData(params.fp_color)))
 
         self.signal = W.QComboBox()
-        for label, value in (("ΔF/F₀ (%)", "dff"), ("Z-score", "z")):
+        for value, label in FP_SIGNALS:
             self.signal.addItem(label, value)
         self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
         self.baseline_mode = W.QComboBox()
@@ -2834,6 +3192,12 @@ class GoNoGoPanel(W.QWidget):
         self.apply_button = W.QPushButton("Update Go/NoGo")
         self.apply_button.clicked.connect(self.requested.emit)
         form.addWidget(self.apply_button, 2, 6, 1, 2)
+        self.spont_config = SpontPeakConfigRow(
+            params.spont_min_height_pct, params.spont_top_pct, params.spont_min_distance_s
+        )
+        self.spont_config.bind_signal(self.signal)
+        self.spont_config.changed.connect(self.changed.emit)
+        form.addWidget(self.spont_config, 3, 0, 1, 8)
         for col in (1, 3, 5, 7):
             form.setColumnStretch(col, 1)
         layout.addWidget(self.controls)
@@ -2855,6 +3219,7 @@ class GoNoGoPanel(W.QWidget):
         self.clear()
 
     def parameters(self) -> GoNoGoParameters:
+        min_h, top_p, dist_s = self.spont_config.values()
         return GoNoGoParameters(
             pre_s=self.pre.value(),
             post_s=self.post.value(),
@@ -2863,6 +3228,9 @@ class GoNoGoPanel(W.QWidget):
             signal=self.signal.currentData(),
             lick_threshold_v=self.lick_threshold.value(),
             quiet_s=self.quiet_s.value(),
+            spont_min_height_pct=min_h,
+            spont_top_pct=top_p,
+            spont_min_distance_s=dist_s,
         )
 
     def set_sweep_bleach_active(self, active: bool) -> None:
@@ -2904,12 +3272,14 @@ class GoNoGoPanel(W.QWidget):
         if result is None:
             return
         use_z = result.params.signal == "z"
-        metric = "FP z-score" if use_z else "ΔF/F₀ (%)"
+        metric = signal_axis_label(result.params.signal)
         bsum = result.behavior_summary
         stat_parts = [
             f"{result.params.fp_color.capitalize()} {metric} ± SEM",
             f"Trials: tone · Reward: Harp TTL + piezo ≥ {result.params.lick_threshold_v:g} V · Random: 1st lick post-manual",
         ]
+        if result.params.signal == "spont_peak" and result.spont_info is not None:
+            stat_parts.append(result.spont_info.short_summary())
         if bsum["n_total"] > 0:
             hr = f"{bsum['hit_rate_pct']:.1f}%" if bsum["hit_rate_pct"] is not None else "n/a"
             far = f"{bsum['false_alarm_rate_pct']:.1f}%" if bsum["false_alarm_rate_pct"] is not None else "n/a"
@@ -2960,6 +3330,9 @@ class GoNoGoPanel(W.QWidget):
             plot.addLegend(offset=(8, 4), colCount=4)
             plot.addItem(pg.InfiniteLine(pos=0.0, angle=90, pen=pg.mkPen("#526778", width=1, style=QtCore.Qt.PenStyle.DashLine)),
                          ignoreBounds=True)
+            if result.params.signal == "spont_peak":
+                plot.addItem(pg.InfiniteLine(pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)),
+                             ignoreBounds=True)
             limits = [0.0]
             for key, label, color in active_cats:
                 group = result.groups[key]
@@ -3002,6 +3375,9 @@ class GoNoGoPanel(W.QWidget):
                 plot.setLabel("left", metric)
                 plot.addItem(pg.InfiniteLine(pos=0.0, angle=90, pen=pg.mkPen("#526778", width=1, style=QtCore.Qt.PenStyle.DashLine)),
                              ignoreBounds=True)
+                if result.params.signal == "spont_peak":
+                    plot.addItem(pg.InfiniteLine(pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)),
+                                 ignoreBounds=True)
                 group = result.groups[key]
                 disp = group.display
                 plot.setTitle(f"{label} · {len(disp.numbers)}/{group.detected} included")

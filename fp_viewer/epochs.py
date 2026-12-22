@@ -2,9 +2,54 @@
 from dataclasses import dataclass, replace
 
 import numpy as np
+from scipy import signal
 from scipy.optimize import least_squares, nnls
 
 from .processing import Processed, checkpoint
+
+FP_SIGNALS = (
+    ("dff", "ΔF/F₀ (%)"),
+    ("z", "Z-score"),
+    ("spont_peak", "Spont. peak norm"),
+)
+VALID_FP_SIGNALS = {key for key, _ in FP_SIGNALS}
+SPONT_EVENT_PRE_MASK_S = 5.0
+SPONT_EVENT_POST_MASK_S = 30.0
+
+
+def signal_axis_label(sig: str) -> str:
+    if sig == "z":
+        return "FP z-score"
+    if sig == "spont_peak":
+        return "ΔF/F₀ / A_spont"
+    return "ΔF/F₀ (%)"
+
+
+def signal_short_label(sig: str) -> str:
+    if sig == "z":
+        return "Z-score"
+    if sig == "spont_peak":
+        return "Spont. peak norm"
+    return "ΔF/F₀ (%)"
+
+
+def signal_file_suffix(sig: str) -> str:
+    if sig == "z":
+        return "_z"
+    if sig == "spont_peak":
+        return "_spont"
+    return ""
+
+
+def validate_spont_params(min_height_pct: float, top_pct: float, min_distance_s: float) -> None:
+    if not np.all(np.isfinite([min_height_pct, top_pct, min_distance_s])):
+        raise ValueError("Spontaneous peak normalization parameters must be finite.")
+    if not (0.001 <= float(min_height_pct) <= 100.0):
+        raise ValueError("Minimum spontaneous peak height must be between 0.001 and 100 % ΔF/F₀.")
+    if not (1.0 <= float(top_pct) <= 100.0):
+        raise ValueError("Top spontaneous peak percentage must be between 1 and 100 %.")
+    if not (0.0 <= float(min_distance_s) <= 60.0):
+        raise ValueError("Minimum inter-peak distance must be between 0 and 60 seconds.")
 
 MAX_TRIAL_SAMPLES = 20_000_000
 FIT_FIELDS = ("f0_at_onset", "f0_slope_per_s", "fit_rmse", "fit_samples")
@@ -481,3 +526,355 @@ def smooth_trace(values: np.ndarray, output_hz: float, smooth_s: float) -> np.nd
     valid = (counts > 0) & finite
     out[valid] = (csum[hi[valid]] - csum[lo[valid]]) / counts[valid]
     return out
+
+
+@dataclass(frozen=True)
+class SpontaneousPeakInfo:
+    """Baseline spontaneous peak detection and top-K% amplitude rescaling provenance."""
+    status: str  # "included" | "no_spontaneous_peaks" | "insufficient_baseline_samples" | "no_unmasked_baseline"
+    a_ref_pct: float
+    n_peaks: int
+    n_top_peaks: int
+    min_height_pct: float
+    top_pct: float
+    min_distance_s: float
+    baseline_duration_s: float
+    peak_rate_hz: float
+    peak_times_s: np.ndarray
+    peak_values_pct: np.ndarray
+    top_mask: np.ndarray
+    baseline_source: str
+    excluded_intervals_s: tuple[tuple[float, float], ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def usable(self) -> bool:
+        return bool(self.status == "included" and np.isfinite(self.a_ref_pct) and self.a_ref_pct > 1e-12)
+
+    def short_summary(self) -> str:
+        if self.usable:
+            return f"A_spont={self.a_ref_pct:.3g}% ΔF/F₀ (top {self.n_top_peaks}/{self.n_peaks} peaks)"
+        reason = self.status.replace("_", " ")
+        return f"Spont. peak norm unavailable ({reason})"
+
+    def metadata(self) -> dict:
+        return {
+            "status": self.status,
+            "formula": "Normalized FP(t) = ΔF/F₀(t) / A_spont, where A_spont = mean(top P% baseline local peaks >= H_min)",
+            "a_ref_pct": _json_float(self.a_ref_pct),
+            "n_peaks": int(self.n_peaks),
+            "n_top_peaks": int(self.n_top_peaks),
+            "min_height_pct": float(self.min_height_pct),
+            "top_pct": float(self.top_pct),
+            "min_distance_s": float(self.min_distance_s),
+            "baseline_duration_s": _json_float(self.baseline_duration_s),
+            "peak_rate_hz": _json_float(self.peak_rate_hz),
+            "baseline_source": self.baseline_source,
+            "excluded_intervals_count": int(len(self.excluded_intervals_s)),
+            "warnings": list(self.warnings),
+        }
+
+
+def _merge_time_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    if not intervals:
+        return []
+    ordered = sorted((float(a), float(b)) for a, b in intervals if np.isfinite(a) and np.isfinite(b) and b > a)
+    if not ordered:
+        return []
+    merged: list[list[float]] = [[ordered[0][0], ordered[0][1]]]
+    for start, end in ordered[1:]:
+        if start <= merged[-1][1] + 1e-9:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(a, b) for a, b in merged]
+
+
+def detect_spontaneous_peaks(
+    time_s: np.ndarray,
+    dff_pct: np.ndarray,
+    output_hz: float,
+    *,
+    baseline_mask: np.ndarray | None = None,
+    min_height_pct: float = 0.2,
+    top_pct: float = 10.0,
+    min_distance_s: float = 0.2,
+    baseline_source: str = "Session baseline",
+    excluded_intervals_s: tuple[tuple[float, float], ...] = (),
+) -> SpontaneousPeakInfo:
+    """Detect local baseline ΔF/F₀ peaks >= min_height_pct and return top-P% mean A_spont."""
+    validate_spont_params(min_height_pct, top_pct, min_distance_s)
+    times = np.asarray(time_s, dtype=float)
+    vals = np.asarray(dff_pct, dtype=float)
+    n = len(times)
+    empty_f = np.empty(0, dtype=float)
+    empty_b = np.empty(0, dtype=bool)
+    if n == 0 or len(vals) != n or not np.isfinite(output_hz) or output_hz <= 0.0:
+        return SpontaneousPeakInfo(
+            status="insufficient_baseline_samples",
+            a_ref_pct=np.nan,
+            n_peaks=0,
+            n_top_peaks=0,
+            min_height_pct=float(min_height_pct),
+            top_pct=float(top_pct),
+            min_distance_s=float(min_distance_s),
+            baseline_duration_s=0.0,
+            peak_rate_hz=np.nan,
+            peak_times_s=empty_f,
+            peak_values_pct=empty_f,
+            top_mask=empty_b,
+            baseline_source=baseline_source,
+            excluded_intervals_s=excluded_intervals_s,
+            warnings=("Insufficient baseline samples for spontaneous peak normalization.",),
+        )
+
+    mask = np.ones(n, dtype=bool) if baseline_mask is None else np.asarray(baseline_mask, dtype=bool)
+    if len(mask) != n:
+        raise ValueError("Baseline mask length must match trace length.")
+    valid = mask & np.isfinite(vals) & np.isfinite(times)
+    valid_count = int(np.count_nonzero(valid))
+    base_dur = float(valid_count / float(output_hz))
+    if valid_count < 3:
+        status = "no_unmasked_baseline" if (baseline_mask is not None and not np.any(mask)) else "insufficient_baseline_samples"
+        warn = (
+            "No event-free baseline remained after excluding external event windows."
+            if status == "no_unmasked_baseline"
+            else "Insufficient finite baseline samples for spontaneous peak detection."
+        )
+        return SpontaneousPeakInfo(
+            status=status,
+            a_ref_pct=np.nan,
+            n_peaks=0,
+            n_top_peaks=0,
+            min_height_pct=float(min_height_pct),
+            top_pct=float(top_pct),
+            min_distance_s=float(min_distance_s),
+            baseline_duration_s=base_dur,
+            peak_rate_hz=np.nan,
+            peak_times_s=empty_f,
+            peak_values_pct=empty_f,
+            top_mask=empty_b,
+            baseline_source=baseline_source,
+            excluded_intervals_s=excluded_intervals_s,
+            warnings=(warn,),
+        )
+
+    dist_samples = max(1, int(round(float(min_distance_s) * float(output_hz)))) if float(min_distance_s) > 0.0 else 1
+    edges = np.diff(np.concatenate(([False], valid, [False])).astype(np.int8))
+    seg_starts = np.flatnonzero(edges == 1)
+    seg_ends = np.flatnonzero(edges == -1)
+
+    peak_idx_list: list[np.ndarray] = []
+    for s0, s1 in zip(seg_starts, seg_ends):
+        if (s1 - s0) < 3:
+            continue
+        seg_peaks, _ = signal.find_peaks(
+            vals[s0:s1],
+            height=float(min_height_pct),
+            distance=dist_samples,
+        )
+        if len(seg_peaks):
+            peak_idx_list.append(seg_peaks + s0)
+
+    if not peak_idx_list:
+        return SpontaneousPeakInfo(
+            status="no_spontaneous_peaks",
+            a_ref_pct=np.nan,
+            n_peaks=0,
+            n_top_peaks=0,
+            min_height_pct=float(min_height_pct),
+            top_pct=float(top_pct),
+            min_distance_s=float(min_distance_s),
+            baseline_duration_s=base_dur,
+            peak_rate_hz=0.0 if base_dur > 0.0 else np.nan,
+            peak_times_s=empty_f,
+            peak_values_pct=empty_f,
+            top_mask=empty_b,
+            baseline_source=baseline_source,
+            excluded_intervals_s=excluded_intervals_s,
+            warnings=(f"No baseline spontaneous peaks >= {min_height_pct:g}% ΔF/F₀ found.",),
+        )
+
+    all_idx = np.concatenate(peak_idx_list)
+    peak_times = times[all_idx]
+    peak_vals = vals[all_idx]
+    n_peaks = int(len(all_idx))
+    n_top = max(1, int(np.ceil(n_peaks * (float(top_pct) / 100.0))))
+    top_order = np.argsort(peak_vals, kind="mergesort")[::-1][:n_top]
+    top_mask = np.zeros(n_peaks, dtype=bool)
+    top_mask[top_order] = True
+    a_ref = float(np.mean(peak_vals[top_order]))
+    if not np.isfinite(a_ref) or a_ref <= 1e-12:
+        return SpontaneousPeakInfo(
+            status="no_spontaneous_peaks",
+            a_ref_pct=np.nan,
+            n_peaks=n_peaks,
+            n_top_peaks=n_top,
+            min_height_pct=float(min_height_pct),
+            top_pct=float(top_pct),
+            min_distance_s=float(min_distance_s),
+            baseline_duration_s=base_dur,
+            peak_rate_hz=float(n_peaks / base_dur) if base_dur > 0.0 else np.nan,
+            peak_times_s=peak_times,
+            peak_values_pct=peak_vals,
+            top_mask=top_mask,
+            baseline_source=baseline_source,
+            excluded_intervals_s=excluded_intervals_s,
+            warnings=("Top spontaneous peak reference amplitude was non-positive or non-finite.",),
+        )
+    warnings_list: list[str] = []
+    if n_peaks < 5:
+        warnings_list.append(
+            f"Only {n_peaks} baseline spontaneous peak(s) detected; verify threshold or baseline length."
+        )
+    return SpontaneousPeakInfo(
+        status="included",
+        a_ref_pct=a_ref,
+        n_peaks=n_peaks,
+        n_top_peaks=n_top,
+        min_height_pct=float(min_height_pct),
+        top_pct=float(top_pct),
+        min_distance_s=float(min_distance_s),
+        baseline_duration_s=base_dur,
+        peak_rate_hz=float(n_peaks / base_dur) if base_dur > 0.0 else np.nan,
+        peak_times_s=peak_times,
+        peak_values_pct=peak_vals,
+        top_mask=top_mask,
+        baseline_source=baseline_source,
+        excluded_intervals_s=excluded_intervals_s,
+        warnings=tuple(warnings_list),
+    )
+
+
+def collect_session_event_onsets(raw, session, alignment) -> np.ndarray:
+    """Gather all imposed external event timestamps in WaveSurfer seconds for baseline masking."""
+    onsets: list[float] = []
+    if raw is not None and len(raw.syringe_intervals):
+        syr = np.asarray(raw.syringe_intervals, dtype=float).reshape(-1, 2)
+        onsets.extend(float(t) for t in syr[:, 0] if np.isfinite(t) and t > 0.0)
+    if session is not None and alignment is not None and alignment.usable:
+        for t in getattr(session, "p0_host", ()):
+            if np.isfinite(t):
+                onsets.append(float(alignment.to_ws(float(t))))
+        for t in getattr(session, "manual_reward_host", ()):
+            if np.isfinite(t):
+                onsets.append(float(alignment.to_ws(float(t))))
+        for trial in getattr(session, "sound_trials", ()):
+            start = getattr(trial, "start_host_s", None)
+            if start is not None and np.isfinite(start):
+                onsets.append(float(alignment.to_ws(float(start))))
+        for trial in getattr(session, "gonogo_trials", ()):
+            start = getattr(trial, "stimulus_host_s", None)
+            if start is not None and np.isfinite(start):
+                onsets.append(float(alignment.to_ws(float(start))))
+    if not onsets:
+        return np.empty(0, dtype=float)
+    arr = np.asarray(onsets, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if not len(arr):
+        return arr
+    arr.sort()
+    # Deduplicate near-identical timestamps (e.g. mirrored sound & GoNoGo tone onsets).
+    keep = np.r_[True, np.diff(arr) > 0.05]
+    return arr[keep]
+
+
+def sweep_spontaneous_peak_info(
+    processed: Processed,
+    duration_s: float,
+    *,
+    min_height_pct: float = 0.2,
+    top_pct: float = 10.0,
+    min_distance_s: float = 0.2,
+    event_onsets_s: np.ndarray | tuple[float, ...] = (),
+    event_pre_mask_s: float = SPONT_EVENT_PRE_MASK_S,
+    event_post_mask_s: float = SPONT_EVENT_POST_MASK_S,
+    baseline_window_s: tuple[float, float] | None = None,
+    cancel=None,
+) -> SpontaneousPeakInfo:
+    """Compute session baseline SpontaneousPeakInfo from a whole-sweep FP trace."""
+    validate_spont_params(min_height_pct, top_pct, min_distance_s)
+    checkpoint(cancel)
+    times = np.asarray(processed.time_s, dtype=float)
+    envelope = np.asarray(processed.envelope, dtype=float)
+    margin = float(processed.edge_margin_s)
+    interior = (times >= margin) & (times <= float(duration_s) - margin)
+
+    # Determine baseline mask first so F0 fitting never leaks post-infusion responses into baseline ΔF/F₀.
+    excluded_merged: list[tuple[float, float]] = []
+    if baseline_window_s is not None:
+        b_start = max(margin, float(baseline_window_s[0]))
+        b_end = min(float(duration_s) - margin, float(baseline_window_s[1]))
+        mask = interior & (times >= b_start) & (times < b_end)
+        source = f"Pre-infusion baseline [{b_start:.1f}, {b_end:.1f}) s"
+    else:
+        mask = interior.copy()
+        onsets = np.asarray(event_onsets_s, dtype=float)
+        onsets = onsets[np.isfinite(onsets)]
+        if len(onsets):
+            raw_excl = [(float(t) - float(event_pre_mask_s), float(t) + float(event_post_mask_s)) for t in onsets]
+            excluded_merged = _merge_time_intervals(raw_excl)
+            for ex_a, ex_b in excluded_merged:
+                mask &= ~((times >= ex_a) & (times <= ex_b))
+            source = (
+                f"Event-free sweep baseline (excluding −{event_pre_mask_s:g}/+{event_post_mask_s:g} s "
+                f"around {len(onsets)} external events)"
+            )
+        else:
+            source = "Full interior sweep baseline (no external events)"
+
+    # Form baseline-detrended ΔF/F₀ (%).
+    f0 = np.full(len(times), np.nan, dtype=float)
+    if baseline_window_s is not None:
+        base_valid = mask & np.isfinite(envelope)
+        n_base = int(np.count_nonzero(base_valid))
+        if n_base >= 10 and float(np.mean(envelope[base_valid])) > 0.0:
+            bt = times[base_valid]
+            t0 = float(bt[0])
+            dt = 1.0 / max(float(processed.output_hz), 1e-6)
+            fit_params, _, _, _, _ = fit_double_exp_offset(bt - t0, envelope[base_valid], dt, cancel)
+            f0 = evaluate_double_exp_offset(fit_params, np.maximum(times, t0), t0)
+        elif n_base >= 1:
+            f0 = np.full(len(times), float(np.mean(envelope[base_valid])), dtype=float)
+    else:
+        bleach = processed.sweep_bleach
+        if bleach is None and len(times) >= 10:
+            bleach = fit_sweep_bleach_detrend(processed, duration_s, cancel=cancel)
+        if bleach is not None:
+            f0 = np.asarray(bleach.bleach_curve, dtype=float)
+        else:
+            valid_env = envelope[interior & np.isfinite(envelope)]
+            med = float(np.median(valid_env)) if len(valid_env) else np.nan
+            f0 = np.full(len(times), med, dtype=float)
+
+    valid_f0 = np.isfinite(f0) & (f0 > 1e-12)
+    dff = np.full(len(times), np.nan, dtype=float)
+    ok = valid_f0 & np.isfinite(envelope)
+    with np.errstate(over="ignore", invalid="ignore"):
+        dff[ok] = 100.0 * (envelope[ok] - f0[ok]) / f0[ok]
+
+    return detect_spontaneous_peaks(
+        times,
+        dff,
+        processed.output_hz,
+        baseline_mask=mask,
+        min_height_pct=min_height_pct,
+        top_pct=top_pct,
+        min_distance_s=min_distance_s,
+        baseline_source=source,
+        excluded_intervals_s=tuple(excluded_merged),
+    )
+
+
+def scale_average_by_spont(avg: Average, info: SpontaneousPeakInfo | None) -> Average:
+    """Rescale a ΔF/F₀ (%) Average by 1 / A_spont, or return an empty Average if unavailable."""
+    size = len(avg.mean)
+    if info is None or not info.usable or not len(avg.numbers):
+        return Average([], np.empty((0, size), dtype=float), np.full(size, np.nan, dtype=float), np.full(size, np.nan, dtype=float))
+    scale = float(info.a_ref_pct)
+    return Average(
+        list(avg.numbers),
+        avg.trials / scale,
+        avg.mean / scale,
+        avg.sem / scale,
+    )

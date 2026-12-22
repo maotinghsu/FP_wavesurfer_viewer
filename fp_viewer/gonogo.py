@@ -7,7 +7,20 @@ import numpy as np
 from scipy.stats import norm
 
 from .data import GoNoGoTrial, RawRecording, SessionData, piezo_samples
-from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid, prepare_event_processed
+from .epochs import (
+    BASELINE_DESCRIPTIONS,
+    VALID_FP_SIGNALS,
+    Average,
+    SpontaneousPeakInfo,
+    add_trial,
+    average,
+    collect_session_event_onsets,
+    epoch_grid,
+    prepare_event_processed,
+    scale_average_by_spont,
+    sweep_spontaneous_peak_info,
+    validate_spont_params,
+)
 from .licks import TIME_EPSILON_S, _bout_onsets, _epoch_touches_mask
 from .processing import Processed, checkpoint
 from .rewards import RewardParameters, _first_lick, piezo_intervals, reward_onsets
@@ -40,6 +53,9 @@ class GoNoGoParameters:
     signal: str = "dff"
     lick_threshold_v: float = 0.1
     quiet_s: float = 1.0
+    spont_min_height_pct: float = 0.2
+    spont_top_pct: float = 10.0
+    spont_min_distance_s: float = 0.2
 
     def validate(self) -> None:
         if not np.all(np.isfinite([self.pre_s, self.post_s, self.lick_threshold_v, self.quiet_s])):
@@ -52,8 +68,9 @@ class GoNoGoParameters:
             raise ValueError("Unknown FP color.")
         if self.baseline_mode not in BASELINE_DESCRIPTIONS:
             raise ValueError("Unknown baseline mode.")
-        if self.signal not in ("dff", "z"):
+        if self.signal not in VALID_FP_SIGNALS:
             raise ValueError("Unknown FP signal.")
+        validate_spont_params(self.spont_min_height_pct, self.spont_top_pct, self.spont_min_distance_s)
 
 
 @dataclass
@@ -66,10 +83,16 @@ class GoNoGoGroup:
     z: Average | None
     message: str
     use_z: bool = False
+    spont: Average | None = None
+    display_signal: str = ""
 
     @property
     def display(self) -> Average:
-        return self.z if (self.use_z and self.z is not None) else self.dff
+        if self.display_signal == "spont_peak" and self.spont is not None:
+            return self.spont
+        if (self.use_z or self.display_signal == "z") and self.z is not None:
+            return self.z
+        return self.dff
 
     @property
     def detected(self) -> int:
@@ -94,6 +117,7 @@ class GoNoGoAnalysis:
     reward_events: list[dict] = field(default_factory=list)
     reward_source: str = ""
     random_reward_events: list[dict] = field(default_factory=list)
+    spont_info: SpontaneousPeakInfo | None = None
 
     def metadata(self) -> dict:
         return {
@@ -112,6 +136,7 @@ class GoNoGoAnalysis:
                 "[manual_reward_onset, min(manual_reward_onset + post_s, next_reward))"
             ),
             "zscore": "Optional; each corrected event uses its own pre-event mean and sample SD (ddof=1)",
+            "spontaneous_peak_norm": self.spont_info.metadata() if self.spont_info is not None else None,
             "sem": "Sample SD across included events divided by sqrt(n); unavailable for n < 2",
             "voluntary_lick_rule": (
                 "Upward piezo threshold crossing after continuous below-threshold samples for quiet_s; "
@@ -203,6 +228,7 @@ def analyze_gonogo(
     aligned_fp, eff_mode, baseline_desc, used_bleach = prepare_event_processed(processed, params.baseline_mode)
 
     want_z = params.signal == "z" or compute_both_metrics
+    want_spont = params.signal == "spont_peak" or compute_both_metrics
     use_z_display = params.signal == "z"
 
     times_piezo, all_voltage = piezo_samples(raw, session, alignment)
@@ -498,6 +524,19 @@ def analyze_gonogo(
     if not voluntary_msg and len(bouts) and not dff_buckets["VoluntaryLick"][0]:
         voluntary_msg = "All detected lick bouts overlapped task or reward windows."
 
+    spont_info: SpontaneousPeakInfo | None = None
+    if want_spont:
+        ext_events = np.unique(np.concatenate((collect_session_event_onsets(raw, session, alignment), reward_times)))
+        spont_info = sweep_spontaneous_peak_info(
+            processed,
+            raw.duration,
+            min_height_pct=params.spont_min_height_pct,
+            top_pct=params.spont_top_pct,
+            min_distance_s=params.spont_min_distance_s,
+            event_onsets_s=ext_events,
+            cancel=cancel,
+        )
+
     groups: dict[str, GoNoGoGroup] = {}
     for key, label, color in GONOGO_CATEGORIES:
         if key == "VoluntaryLick":
@@ -516,15 +555,20 @@ def analyze_gonogo(
                 g_msg = f"No {label} trials."
             else:
                 g_msg = ""
+        dff_avg = average(*dff_buckets[key], len(relative))
+        z_avg = average(*z_buckets[key], len(relative)) if z_buckets is not None else None
+        sp_avg = scale_average_by_spont(dff_avg, spont_info) if want_spont else None
         groups[key] = GoNoGoGroup(
             key=key,
             label=label,
             color=color,
             events=events,
-            dff=average(*dff_buckets[key], len(relative)),
-            z=average(*z_buckets[key], len(relative)) if z_buckets is not None else None,
+            dff=dff_avg,
+            z=z_avg,
             message=g_msg,
             use_z=use_z_display,
+            spont=sp_avg,
+            display_signal=params.signal,
         )
 
     summary = _compute_behavior_summary(session.gonogo_trials)
@@ -561,4 +605,5 @@ def analyze_gonogo(
         reward_events=reward_events,
         reward_source=reward_source,
         random_reward_events=random_reward_events,
+        spont_info=spont_info,
     )

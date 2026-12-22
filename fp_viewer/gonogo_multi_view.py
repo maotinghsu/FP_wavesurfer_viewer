@@ -8,9 +8,9 @@ import numpy as np
 from PySide6 import QtCore, QtWidgets as W
 import pyqtgraph as pg
 
-from .analysis_views import DarkBaselineSelector, number
+from .analysis_views import DarkBaselineSelector, PostFilterSelector, SpontPeakConfigRow, number
 from .data import Recording
-from .epochs import BASELINE_MODES
+from .epochs import BASELINE_MODES, signal_axis_label
 from .gonogo import GONOGO_CATEGORIES, GONOGO_LAYOUT_MODES
 from .gonogo_multi import (
     ALL_PHASES_KEY,
@@ -393,6 +393,12 @@ class GoNoGoMultiPanel(W.QWidget):
         proc_form.addRow(self.read_h5_timing_button)
         self._ttl_proc_rows.append((None, self.read_h5_timing_button))
         proc_form.addRow("Pulse thresh", self.pulse_threshold_v)
+        self.post_filter_selector = PostFilterSelector(
+            filter_type=proc.post_filter,
+            cutoff_hz=proc.post_filter_hz,
+            order=proc.post_filter_order,
+        )
+        proc_form.addRow(self.post_filter_selector)
         proc_form.addRow(self.bleach_detrend)
         self.dark_baseline_selector = DarkBaselineSelector(
             enabled=proc.dark_baseline_enabled,
@@ -427,6 +433,11 @@ class GoNoGoMultiPanel(W.QWidget):
         self.smooth_s.setSpecialValueText("Off")
 
         gn_form.addRow("Display / Base", self._pair_widget(self.signal, self.baseline_mode))
+        self.spont_config = SpontPeakConfigRow(
+            p.spont_min_height_pct, p.spont_top_pct, p.spont_min_distance_s
+        )
+        self.spont_config.bind_signal(self.signal)
+        gn_form.addRow(self.spont_config)
         gn_form.addRow("Before / After", self._pair_widget(self.pre_s, self.post_s))
         gn_form.addRow("Piezo ≥ / Quiet", self._pair_widget(self.lick_threshold_v, self.quiet_s))
         gn_form.addRow("Display smooth", self.smooth_s)
@@ -475,6 +486,8 @@ class GoNoGoMultiPanel(W.QWidget):
         for check in (self.ttl_subtract_dark, self.ttl_dual_led, self.bleach_detrend):
             check.toggled.connect(lambda *_: self._fit_param_changed())
         self.dark_baseline_selector.changed.connect(self._fit_param_changed)
+        self.post_filter_selector.changed.connect(self._fit_param_changed)
+        self.spont_config.changed.connect(self._fit_param_changed)
 
     @staticmethod
     def _pair_widget(left: W.QWidget, right: W.QWidget) -> W.QWidget:
@@ -741,6 +754,9 @@ class GoNoGoMultiPanel(W.QWidget):
             trace_display=self.across_trace_mode.currentData() or "smoothed",
             show_individual_mice=self.show_individual_check.isChecked(),
             layout_mode=self.across_layout_mode.currentData() or "overlay",
+            spont_min_height_pct=self.spont_config.values()[0],
+            spont_top_pct=self.spont_config.values()[1],
+            spont_min_distance_s=self.spont_config.values()[2],
         )
 
     def processing_parameters(self) -> Parameters:
@@ -776,6 +792,9 @@ class GoNoGoMultiPanel(W.QWidget):
             dark_baseline_enabled=self.dark_baseline_selector.is_enabled(),
             dark_baseline_path=self.dark_baseline_selector.file_path(),
             dark_baseline_sweep=self.dark_baseline_selector.sweep_name(),
+            post_filter=self.post_filter_selector.filter_type(),
+            post_filter_hz=self.post_filter_selector.cutoff_hz(),
+            post_filter_order=self.post_filter_selector.order(),
         )
 
     def recordings_map(self) -> dict[Path, Recording]:
@@ -973,6 +992,11 @@ class GoNoGoMultiPanel(W.QWidget):
                 processing.dark_baseline_path,
                 processing.dark_baseline_sweep,
             )
+            self.post_filter_selector.set_values(
+                processing.post_filter,
+                processing.post_filter_hz,
+                processing.post_filter_order,
+            )
 
             self.signal.setCurrentIndex(max(0, self.signal.findData(params.signal)))
             self.baseline_mode.setCurrentIndex(max(0, self.baseline_mode.findData(params.baseline_mode)))
@@ -986,6 +1010,11 @@ class GoNoGoMultiPanel(W.QWidget):
             self.across_trace_mode.setCurrentIndex(max(0, self.across_trace_mode.findData(params.trace_display)))
             self.within_layout_mode.setCurrentIndex(max(0, self.within_layout_mode.findData(params.layout_mode)))
             self.across_layout_mode.setCurrentIndex(max(0, self.across_layout_mode.findData(params.layout_mode)))
+            self.spont_config.set_values(
+                params.spont_min_height_pct,
+                params.spont_top_pct,
+                params.spont_min_distance_s,
+            )
 
             self.table.setRowCount(0)
             self._entries.clear()
@@ -1087,7 +1116,7 @@ class GoNoGoMultiPanel(W.QWidget):
         mouse = self.mouse_box.currentData() or result.mice[0]
         phase_key = self.within_phase_box.currentData() or ALL_PHASES_KEY
         signal = result.params.signal
-        metric = "FP z-score" if signal == "z" else "ΔF/F₀ (%)"
+        metric = signal_axis_label(signal)
         trace_mode = self.within_trace_mode.currentData() or "smoothed"
         layout_mode = self.within_layout_mode.currentData() or "overlay"
 
@@ -1113,6 +1142,9 @@ class GoNoGoMultiPanel(W.QWidget):
             plot.addLegend(offset=(8, 4), colCount=4)
             plot.addItem(pg.InfiniteLine(pos=0.0, angle=90, pen=pg.mkPen("#526778", width=1, style=QtCore.Qt.PenStyle.DashLine)),
                          ignoreBounds=True)
+            if signal == "spont_peak":
+                plot.addItem(pg.InfiniteLine(pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)),
+                             ignoreBounds=True)
             for key, label, color in active_cats:
                 tr = result.within_mouse.get((mouse, phase_key, key))
                 if tr is None or tr.session_count == 0:
@@ -1149,6 +1181,9 @@ class GoNoGoMultiPanel(W.QWidget):
                 plot.setLabel("left", metric)
                 plot.addItem(pg.InfiniteLine(pos=0.0, angle=90, pen=pg.mkPen("#526778", width=1, style=QtCore.Qt.PenStyle.DashLine)),
                              ignoreBounds=True)
+                if signal == "spont_peak":
+                    plot.addItem(pg.InfiniteLine(pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)),
+                                 ignoreBounds=True)
                 tr = result.within_mouse.get((mouse, phase_key, key))
                 if tr is not None and tr.session_count > 0:
                     counts_parts.append(f"{label}: {tr.total_events} ({tr.session_count} sess)")
@@ -1195,7 +1230,7 @@ class GoNoGoMultiPanel(W.QWidget):
             return
         phase_key = self.across_phase_box.currentData() or ALL_PHASES_KEY
         signal = result.params.signal
-        metric = "FP z-score" if signal == "z" else "ΔF/F₀ (%)"
+        metric = signal_axis_label(signal)
         trace_mode = self.across_trace_mode.currentData() or "smoothed"
         layout_mode = self.across_layout_mode.currentData() or "overlay"
         show_mice = self.show_individual_check.isChecked()
@@ -1230,6 +1265,8 @@ class GoNoGoMultiPanel(W.QWidget):
                 for tr in grp.mouse_traces.values():
                     if signal == "z" and tr.z_status != "included":
                         continue
+                    if signal == "spont_peak" and tr.spont_status != "included":
+                        continue
                     tr_sm = tr.smoothed_display(signal)
                     vals = tr_sm if (use_sm and tr_sm is not None) else tr.display_values(signal)
                     plot.plot(tr.time_s, vals, pen=pg.mkPen(faint, width=0.9), connect="finite")
@@ -1263,6 +1300,9 @@ class GoNoGoMultiPanel(W.QWidget):
             plot.addLegend(offset=(8, 4), colCount=4)
             plot.addItem(pg.InfiniteLine(pos=0.0, angle=90, pen=pg.mkPen("#526778", width=1, style=QtCore.Qt.PenStyle.DashLine)),
                          ignoreBounds=True)
+            if signal == "spont_peak":
+                plot.addItem(pg.InfiniteLine(pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)),
+                             ignoreBounds=True)
             for key, label, color in active_cats:
                 _draw_cat(plot, key, label, color, with_legend=True)
             plot.setXRange(-result.params.pre_s, result.params.post_s, padding=0)
@@ -1280,6 +1320,9 @@ class GoNoGoMultiPanel(W.QWidget):
                 plot.setLabel("left", metric)
                 plot.addItem(pg.InfiniteLine(pos=0.0, angle=90, pen=pg.mkPen("#526778", width=1, style=QtCore.Qt.PenStyle.DashLine)),
                              ignoreBounds=True)
+                if signal == "spont_peak":
+                    plot.addItem(pg.InfiniteLine(pos=1.0, angle=0, pen=pg.mkPen("#c43e52", width=1.0, style=QtCore.Qt.PenStyle.DotLine)),
+                                 ignoreBounds=True)
                 _draw_cat(plot, key, label, color, with_legend=False)
                 grp = result.cohort.get((phase_key, key))
                 n_m = grp.n_mice(signal) if grp is not None else 0

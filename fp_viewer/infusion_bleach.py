@@ -8,7 +8,17 @@ from typing import Callable
 import numpy as np
 
 from .data import Recording, Sweep
-from .epochs import DFF_FORMULA, MAX_TRIAL_SAMPLES, evaluate_double_exp_offset, fit_double_exp_offset, smooth_trace
+from .epochs import (
+    DFF_FORMULA,
+    FP_SIGNALS,
+    MAX_TRIAL_SAMPLES,
+    SpontaneousPeakInfo,
+    detect_spontaneous_peaks,
+    evaluate_double_exp_offset,
+    fit_double_exp_offset,
+    smooth_trace,
+    validate_spont_params,
+)
 from .infusions import CONDITIONS, InfusionSweep, ShamSweepCache, load_infusion_sweep
 from .pipeline import Preview
 from .processing import Processed, checkpoint
@@ -44,10 +54,7 @@ BASELINE_WINDOW_MODES = (
     ("before_infusion", "Before 1st infusion (rel)"),
     ("manual", "Manual sweep time"),
 )
-BLEACH_SIGNALS = (
-    ("dff", "ΔF/F₀ (%)"),
-    ("z", "Z-score"),
-)
+BLEACH_SIGNALS = FP_SIGNALS
 TIME_AXIS_MODES = (
     ("sweep", "Sweep time (s)"),
     ("infusion", "From 1st infusion (s)"),
@@ -78,6 +85,9 @@ class InfusionBleachParameters:
     smooth_s: float = 0.0
     baseline_rel_start_s: float = -600.0
     baseline_rel_end_s: float = 0.0
+    spont_min_height_pct: float = 0.2
+    spont_top_pct: float = 10.0
+    spont_min_distance_s: float = 0.2
 
     def validate(self) -> None:
         if self.model not in BLEACH_MODEL_DESCRIPTIONS:
@@ -109,6 +119,7 @@ class InfusionBleachParameters:
             raise ValueError("Pre-infusion baseline end must be greater than baseline start (e.g., -600 s to 0 s).")
         if not (0.0 <= self.smooth_s <= 600.0):
             raise ValueError("Smoothing window must be between 0 and 600 seconds.")
+        validate_spont_params(self.spont_min_height_pct, self.spont_top_pct, self.spont_min_distance_s)
 
 
 def evaluate_bleach_curve(model: str, fit_params: dict[str, float],
@@ -187,14 +198,26 @@ class InfusionBleachAnalysis:
     control_offset: float | None = None
     control_scaling: str = ""
     control_align: str = ""
+    spont_norm: np.ndarray | None = None
+    spont_status: str = ""
+    spont_info: SpontaneousPeakInfo | None = None
+    smoothed_spont: np.ndarray | None = None
 
     @property
     def display_values(self) -> np.ndarray:
-        return self.z_score if self.params.signal == "z" else self.dff
+        if self.params.signal == "z":
+            return self.z_score
+        if self.params.signal == "spont_peak":
+            return self.spont_norm if self.spont_norm is not None else np.full(len(self.dff), np.nan, dtype=float)
+        return self.dff
 
     @property
     def smoothed_display(self) -> np.ndarray | None:
-        return self.smoothed_z if self.params.signal == "z" else self.smoothed_dff
+        if self.params.signal == "z":
+            return self.smoothed_z
+        if self.params.signal == "spont_peak":
+            return self.smoothed_spont
+        return self.smoothed_dff
 
     @staticmethod
     def _fmt_tau(tau: float) -> str:
@@ -250,6 +273,8 @@ class InfusionBleachAnalysis:
             "z_status": self.z_status,
             "baseline_dff_mean": _json_float(self.baseline_dff_mean),
             "baseline_dff_sd": _json_float(self.baseline_dff_sd),
+            "spont_status": self.spont_status,
+            "spontaneous_peak_norm": self.spont_info.metadata() if self.spont_info is not None else None,
             "warnings": list(self.warnings),
             "message": self.message,
         }
@@ -367,6 +392,30 @@ def _finalize_bleach_analysis(
     else:
         smoothed_z = np.full(len(times), np.nan, dtype=float) if params.smooth_s > 0.0 else None
 
+    base_mask = np.zeros(len(times), dtype=bool)
+    base_mask[base_a:base_b] = True
+    spont_info = detect_spontaneous_peaks(
+        times,
+        dff,
+        processed.output_hz,
+        baseline_mask=base_mask,
+        min_height_pct=params.spont_min_height_pct,
+        top_pct=params.spont_top_pct,
+        min_distance_s=params.spont_min_distance_s,
+        baseline_source=f"Pre-infusion baseline [{fit_start_s:.1f}, {fit_end_s:.1f}) s",
+    )
+    spont_status = spont_info.status
+    if spont_info.usable:
+        spont_norm = dff / float(spont_info.a_ref_pct)
+        smoothed_spont = smooth_trace(spont_norm, processed.output_hz, params.smooth_s)
+    else:
+        spont_norm = np.full(len(times), np.nan, dtype=float)
+        smoothed_spont = np.full(len(times), np.nan, dtype=float) if params.smooth_s > 0.0 else None
+        if params.signal == "spont_peak":
+            warnings.extend(spont_info.warnings)
+    if params.signal == "spont_peak" and spont_info.usable and spont_info.warnings:
+        warnings.extend(spont_info.warnings)
+
     if params.time_axis == "infusion":
         if first_infusion_s is None:
             time_origin_s = 0.0
@@ -414,6 +463,10 @@ def _finalize_bleach_analysis(
         control_offset=control_offset,
         control_scaling=control_scaling,
         control_align=control_align,
+        spont_norm=spont_norm,
+        spont_status=spont_status,
+        spont_info=spont_info,
+        smoothed_spont=smoothed_spont,
     )
 
 
@@ -1108,6 +1161,9 @@ class InfusionBleachComparisonParameters:
     show_difference: bool = False
     baseline_rel_start_s: float = -600.0
     baseline_rel_end_s: float = 0.0
+    spont_min_height_pct: float = 0.2
+    spont_top_pct: float = 10.0
+    spont_min_distance_s: float = 0.2
 
     def to_bleach_params(self) -> InfusionBleachParameters:
         return InfusionBleachParameters(
@@ -1121,6 +1177,9 @@ class InfusionBleachComparisonParameters:
             smooth_s=self.smooth_s,
             baseline_rel_start_s=self.baseline_rel_start_s,
             baseline_rel_end_s=self.baseline_rel_end_s,
+            spont_min_height_pct=self.spont_min_height_pct,
+            spont_top_pct=self.spont_top_pct,
+            spont_min_distance_s=self.spont_min_distance_s,
         )
 
     def validate(self) -> None:
@@ -1143,12 +1202,25 @@ class BleachDifference:
     smoothed_dff_diff: np.ndarray | None
     smoothed_z_diff: np.ndarray | None
     filter_edge: np.ndarray
+    drug_spont: np.ndarray | None = None
+    sham_spont: np.ndarray | None = None
+    spont_diff: np.ndarray | None = None
+    spont_status: str = ""
+    smoothed_spont_diff: np.ndarray | None = None
 
     def display_values(self, signal: str) -> np.ndarray:
-        return self.z_diff if signal == "z" else self.dff_diff
+        if signal == "z":
+            return self.z_diff
+        if signal == "spont_peak":
+            return self.spont_diff if self.spont_diff is not None else np.full(len(self.dff_diff), np.nan, dtype=float)
+        return self.dff_diff
 
     def smoothed_display(self, signal: str) -> np.ndarray | None:
-        return self.smoothed_z_diff if signal == "z" else self.smoothed_dff_diff
+        if signal == "z":
+            return self.smoothed_z_diff
+        if signal == "spont_peak":
+            return self.smoothed_spont_diff
+        return self.smoothed_dff_diff
 
 
 def _interp_masked(grid: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -1247,6 +1319,19 @@ def _compute_bleach_difference(
     else:
         smoothed_z_diff = np.full(len(grid), np.nan, dtype=float) if smooth_s > 0.0 else None
 
+    if drug.spont_status == "included" and sham.spont_status == "included" and drug.spont_norm is not None and sham.spont_norm is not None:
+        drug_spont = _interp_masked(grid, x_drug, drug.spont_norm)
+        sham_spont = _interp_masked(grid, x_sham, sham.spont_norm)
+        spont_diff = drug_spont - sham_spont
+        spont_status = "included"
+        smoothed_spont_diff = smooth_trace(spont_diff, rate, smooth_s)
+    else:
+        drug_spont = _interp_masked(grid, x_drug, drug.spont_norm) if (drug.spont_status == "included" and drug.spont_norm is not None) else np.full(len(grid), np.nan)
+        sham_spont = _interp_masked(grid, x_sham, sham.spont_norm) if (sham.spont_status == "included" and sham.spont_norm is not None) else np.full(len(grid), np.nan)
+        spont_diff = np.full(len(grid), np.nan, dtype=float)
+        spont_status = "no_spontaneous_peaks"
+        smoothed_spont_diff = np.full(len(grid), np.nan, dtype=float) if smooth_s > 0.0 else None
+
     return (
         BleachDifference(
             time_s=grid,
@@ -1261,6 +1346,11 @@ def _compute_bleach_difference(
             smoothed_dff_diff=smoothed_dff_diff,
             smoothed_z_diff=smoothed_z_diff,
             filter_edge=filter_edge,
+            drug_spont=drug_spont,
+            sham_spont=sham_spont,
+            spont_diff=spont_diff,
+            spont_status=spont_status,
+            smoothed_spont_diff=smoothed_spont_diff,
         ),
         warnings,
     )

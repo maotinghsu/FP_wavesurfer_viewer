@@ -21,9 +21,11 @@ from .processing import (
     Parameters,
     Processed,
     apply_dark_baseline,
+    apply_post_filter,
     checkpoint,
     demodulate,
     extract_interleaved_ttl,
+    post_filter_cache_key,
     uses_ao_schedule,
 )
 from .sync import Alignment, align_sweep
@@ -312,6 +314,7 @@ class Pipeline:
             self.session, self.session_key = session, session_key
 
         dark_key = dark_baseline_cache_key(params)
+        post_key = post_filter_cache_key(params)
         if params.processing_mode == "interleaved_ttl":
             ttl_key = (
                 "interleaved_ttl",
@@ -329,12 +332,13 @@ class Pipeline:
                 params.green_enabled,
                 params.bleach_detrend,
                 dark_key,
+                post_key,
             )
             envelope_key = (raw_key, ttl_key)
             green_key = (raw_key, ttl_key)
         else:
-            envelope_key = (raw_key, "demodulation", params.carrier_hz, params.lowpass_hz, params.output_hz, params.bleach_detrend, dark_key)
-            green_key = (raw_key, "demodulation", params.green_carrier_hz, params.lowpass_hz, params.output_hz, params.bleach_detrend, dark_key)
+            envelope_key = (raw_key, "demodulation", params.carrier_hz, params.lowpass_hz, params.output_hz, params.bleach_detrend, dark_key, post_key)
+            green_key = (raw_key, "demodulation", params.green_carrier_hz, params.lowpass_hz, params.output_hz, params.bleach_detrend, dark_key, post_key)
 
         if params.red_enabled:
             if envelope_key != self.envelope_key:
@@ -356,6 +360,7 @@ class Pipeline:
                     )
                     if dark_red is not None:
                         processed = apply_dark_baseline(processed, dark_red)
+                processed = apply_post_filter(processed, params, cancel=cancel, progress=progress)
                 if params.bleach_detrend:
                     processed = replace(
                         processed,
@@ -386,6 +391,7 @@ class Pipeline:
                     )
                     if dark_green is not None:
                         green = apply_dark_baseline(green, dark_green)
+                green = apply_post_filter(green, params, cancel=cancel, progress=progress)
                 if params.bleach_detrend:
                     green = replace(
                         green,

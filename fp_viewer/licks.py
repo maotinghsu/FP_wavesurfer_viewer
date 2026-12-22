@@ -6,7 +6,20 @@ from dataclasses import asdict, dataclass, replace
 import numpy as np
 
 from .data import RawRecording, SessionData, piezo_samples
-from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid, prepare_event_processed
+from .epochs import (
+    BASELINE_DESCRIPTIONS,
+    VALID_FP_SIGNALS,
+    Average,
+    SpontaneousPeakInfo,
+    add_trial,
+    average,
+    collect_session_event_onsets,
+    epoch_grid,
+    prepare_event_processed,
+    scale_average_by_spont,
+    sweep_spontaneous_peak_info,
+    validate_spont_params,
+)
 from .processing import Processed, checkpoint
 from .rewards import LickQCEdit, RewardAnalysis, RewardParameters, lick_event_key, piezo_intervals
 from .sync import Alignment
@@ -24,12 +37,16 @@ class LickParameters:
     post_s: float = 5.
     quiet_s: float = 1.
     signal: str = "dff"
+    spont_min_height_pct: float = 0.2
+    spont_top_pct: float = 10.0
+    spont_min_distance_s: float = 0.2
 
     def validate(self):
         if not all(.01 <= duration <= 3600 for duration in (self.pre_s, self.post_s, self.quiet_s)):
             raise ValueError("Lick windows and quiet duration must be between 0.01 and 3600 seconds")
-        if self.signal not in ("dff", "z"):
+        if self.signal not in VALID_FP_SIGNALS:
             raise ValueError("Unknown FP signal")
+        validate_spont_params(self.spont_min_height_pct, self.spont_top_pct, self.spont_min_distance_s)
 
 
 @dataclass
@@ -38,10 +55,15 @@ class LickGroup:
     dff: Average
     z: Average | None
     message: str
+    spont: Average | None = None
 
     @property
     def display(self):
-        return self.z if self.z is not None else self.dff
+        if self.z is not None:
+            return self.z
+        if self.spont is not None:
+            return self.spont
+        return self.dff
 
     @property
     def detected(self):
@@ -59,6 +81,7 @@ class LickAnalysis:
     groups: dict[str, LickGroup]
     sweep_bleach_detrend: bool = False
     baseline_method: str = ""
+    spont_info: SpontaneousPeakInfo | None = None
 
     def metadata(self):
         return {
@@ -81,9 +104,11 @@ class LickAnalysis:
                          "gaps greater than max(10 ms, 5 median sample intervals), invalid samples, "
                          "and sweep boundaries reset quiet history",
             "zscore": "Optional; each corrected event uses its own pre-lick mean and sample SD (ddof=1)",
+            "spontaneous_peak_norm": self.spont_info.metadata() if self.spont_info is not None else None,
             "sem": "Sample SD across included events divided by sqrt(n); unavailable for n < 2",
             "groups": {key: {"detected": group.detected, "included_events": group.dff.numbers,
                              "included_z_events": group.z.numbers if group.z is not None else None,
+                             "included_spont_events": group.spont.numbers if group.spont is not None else None,
                              "qc_excluded_events": [e["event"] for e in group.events if e.get("qc_excluded")],
                              "message": group.message, "events": group.events} for key, group in self.groups.items()},
             "qc_notes_count": sum(1 for group in self.groups.values() for e in group.events if e.get("qc_note")),
@@ -179,6 +204,19 @@ def analyze_licks(raw: RawRecording, session: SessionData, processed: Processed,
                                    status=row["lick_status"] if onset is None else None))
     voluntary_events = [_event(i, float(onset), status="reward_window_overlap" if excluded else None)
                         for i, (onset, excluded) in enumerate(zip(bouts, masked), 1)]
+    spont_info: SpontaneousPeakInfo | None = None
+    if params.signal == "spont_peak":
+        rw_onsets = np.asarray([row["onset_s"] for row in reward.trials if row.get("onset_s") is not None], dtype=float)
+        ext_events = np.unique(np.concatenate((collect_session_event_onsets(raw, session, alignment), rw_onsets)))
+        spont_info = sweep_spontaneous_peak_info(
+            processed,
+            raw.duration,
+            min_height_pct=params.spont_min_height_pct,
+            top_pct=params.spont_top_pct,
+            min_distance_s=params.spont_min_distance_s,
+            event_onsets_s=ext_events,
+            cancel=cancel,
+        )
     groups = {}
     for (key, label, _), events, message in zip(LICK_GROUPS, (first_events, voluntary_events),
                                                  (first_message, voluntary_message)):
@@ -195,12 +233,14 @@ def analyze_licks(raw: RawRecording, session: SessionData, processed: Processed,
             event["auto_fp_status"] = event["fp_status"]
             if "z_status" in event:
                 event["auto_z_status"] = event["z_status"]
-        groups[key] = LickGroup(events, average(*dff, len(relative)),
-                               average(*z, len(relative)) if z is not None else None, message)
+        dff_avg = average(*dff, len(relative))
+        z_avg = average(*z, len(relative)) if z is not None else None
+        sp_avg = scale_average_by_spont(dff_avg, spont_info) if params.signal == "spont_peak" else None
+        groups[key] = LickGroup(events, dff_avg, z_avg, message, spont=sp_avg)
     checkpoint(cancel)
     timing = "native WaveSurfer piezo" if raw.piezo_voltage is not None else alignment.status
     return LickAnalysis(params, reward.params, reward.source_label, timing, mask, relative, groups,
-                        sweep_bleach_detrend=used_bleach, baseline_method=baseline_desc)
+                        sweep_bleach_detrend=used_bleach, baseline_method=baseline_desc, spont_info=spont_info)
 
 
 def apply_lick_qc(base: LickAnalysis, annotations: dict[str, LickQCEdit] | None) -> LickAnalysis:
@@ -247,10 +287,12 @@ def apply_lick_qc(base: LickAnalysis, annotations: dict[str, LickQCEdit] | None)
                 z_traces.append(z_map[num])
             events.append(copy_ev)
 
+        new_dff = average(dff_nums, dff_traces, size)
         new_groups[key] = LickGroup(
             events,
-            average(dff_nums, dff_traces, size),
+            new_dff,
             average(z_nums, z_traces, size) if group.z is not None else None,
             group.message,
+            spont=scale_average_by_spont(new_dff, base.spont_info) if group.spont is not None else None,
         )
     return replace(base, groups=new_groups)

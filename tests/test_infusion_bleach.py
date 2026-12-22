@@ -331,6 +331,7 @@ def test_infusion_bleach_tab_gui_export_and_seek(app, example, tmp_path, monkeyp
         assert csv_data.dtype.names == (
             "time_s", "relative_to_infusion_s", "envelope", "predicted_f0", "dff_percent",
             "z_score", "smoothed_dff_percent", "smoothed_z_score", "syringe_high", "filter_edge",
+            "spont_norm", "smoothed_spont_norm",
         )
         assert len(csv_data) == len(panel.result.time_s)
         assert (export_dir / "infusion_bleach_summary.png").stat().st_size > 1000

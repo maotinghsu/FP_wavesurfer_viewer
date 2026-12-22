@@ -53,6 +53,7 @@ from .analysis_views import (
     GoNoGoPanel,
     InfusionBleachPanel,
     LickPanel,
+    PostFilterSelector,
     RewardPanel,
     SweepMultiInfusionPanel,
     TTLChannelOverlay,
@@ -380,6 +381,14 @@ class MainWindow(W.QMainWindow):
         ttl_bottom_row.addWidget(self.read_h5_timing_button)
         processing.addRow(ttl_bottom)
         self._ttl_rows.append((None, ttl_bottom))
+
+        self.post_filter_selector = PostFilterSelector(
+            filter_type=params.post_filter,
+            cutoff_hz=params.post_filter_hz,
+            order=params.post_filter_order,
+        )
+        self.post_filter_selector.changed.connect(self._mark_dirty)
+        processing.addRow(self.post_filter_selector)
 
         self.bleach_detrend_check = W.QCheckBox("Exp bleach detrend (events)")
         self.bleach_detrend_check.setChecked(params.bleach_detrend)
@@ -786,6 +795,9 @@ class MainWindow(W.QMainWindow):
             dark_baseline_enabled=self.dark_baseline_selector.is_enabled(),
             dark_baseline_path=self.dark_baseline_selector.file_path(),
             dark_baseline_sweep=self.dark_baseline_selector.sweep_name(),
+            post_filter=self.post_filter_selector.filter_type(),
+            post_filter_hz=self.post_filter_selector.cutoff_hz(),
+            post_filter_order=self.post_filter_selector.order(),
             **{key: control.value() for key, control in self.extra_channels.items()},
         )
 
@@ -1302,6 +1314,14 @@ class MainWindow(W.QMainWindow):
                     f"({Path(db.source_h5).name} · {db.sweep_name}, ch {db.fp_channel}, {db.sample_count:,} samples)"
                 )
                 lines.extend(db.warnings)
+        for color_label, proc in (("Red", self.preview.processed), ("Green", self.preview.green_processed)):
+            if proc is not None and proc.post_filter is not None:
+                pf = proc.post_filter
+                lines.append(
+                    f"{color_label} post-filter: {pf.short_summary()} "
+                    f"(fs={pf.sample_rate_hz:g} Hz, edge {pf.edge_margin_s:.3g} s)"
+                )
+                lines.extend(pf.warnings)
         for color_label, proc in (("Red", self.preview.processed), ("Green", self.preview.green_processed)):
             if proc is not None and proc.sweep_bleach is not None:
                 sb = proc.sweep_bleach

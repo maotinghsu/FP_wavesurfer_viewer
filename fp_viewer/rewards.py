@@ -6,7 +6,20 @@ from dataclasses import asdict, dataclass, field, replace
 import numpy as np
 
 from .data import RawRecording, SessionData, piezo_samples
-from .epochs import BASELINE_DESCRIPTIONS, Average, add_trial, average, epoch_grid, prepare_event_processed
+from .epochs import (
+    BASELINE_DESCRIPTIONS,
+    VALID_FP_SIGNALS,
+    Average,
+    SpontaneousPeakInfo,
+    add_trial,
+    average,
+    collect_session_event_onsets,
+    epoch_grid,
+    prepare_event_processed,
+    scale_average_by_spont,
+    sweep_spontaneous_peak_info,
+    validate_spont_params,
+)
 from .processing import Processed, checkpoint
 from .sync import Alignment
 
@@ -46,11 +59,14 @@ class RewardParameters:
     bin_s: float = .25
     fp_color: str = "red"
     baseline_mode: str = "linear"
+    spont_min_height_pct: float = 0.2
+    spont_top_pct: float = 10.0
+    spont_min_distance_s: float = 0.2
 
     def validate(self):
         if self.source not in ("auto", "alignment", "p0", "syringe", "none"):
             raise ValueError("Unknown reward event source")
-        if self.signal not in ("dff", "z"):
+        if self.signal not in VALID_FP_SIGNALS:
             raise ValueError("Unknown FP signal")
         if self.fp_color not in ("red", "green"):
             raise ValueError("Unknown FP color")
@@ -62,6 +78,7 @@ class RewardParameters:
             raise ValueError("Reward windows must be positive and no longer than 3600 seconds")
         if not 0 < self.bin_s <= self.post_s or self.post_s / self.bin_s > 10000:
             raise ValueError("Histogram bin width must be positive, no longer than the response window, and produce at most 10,000 bins")
+        validate_spont_params(self.spont_min_height_pct, self.spont_top_pct, self.spont_min_distance_s)
 
 
 @dataclass
@@ -78,10 +95,16 @@ class RewardAnalysis:
     first_lick_times_s: dict[int, float] = field(default_factory=dict)
     sweep_bleach_detrend: bool = False
     baseline_method: str = ""
+    spont: Average | None = None
+    spont_info: SpontaneousPeakInfo | None = None
 
     @property
     def display(self):
-        return self.z if self.z is not None else self.dff
+        if self.params.signal == "z" and self.z is not None:
+            return self.z
+        if self.params.signal == "spont_peak" and self.spont is not None:
+            return self.spont
+        return self.dff
 
     def metadata(self):
         return {"parameters": asdict(self.params),
@@ -91,6 +114,8 @@ class RewardAnalysis:
                 "message": self.message, "trials": self.trials,
                 "included_fp_trials": self.dff.numbers,
                 "included_z_trials": self.z.numbers if self.z is not None else None,
+                "included_spont_trials": self.spont.numbers if self.spont is not None else None,
+                "spontaneous_peak_norm": self.spont_info.metadata() if self.spont_info is not None else None,
                 "qc_excluded_trials": [t["trial"] for t in self.trials if t.get("qc_excluded")],
                 "qc_notes_count": sum(1 for t in self.trials if t.get("qc_note")),
                 "zscore": "Optional; each corrected trial uses its own pre-event mean and sample SD (ddof=1)",
@@ -211,10 +236,29 @@ def analyze_rewards(raw: RawRecording, session: SessionData, processed: Processe
     edges = np.append(edges, params.post_s)
     latencies = [t["first_lick_latency_s"] for t in trials if t["lick_status"] == "detected"]
     counts, _ = np.histogram(latencies, bins=edges)
-    return RewardAnalysis(params, source_label, message, relative, average(*dff, len(relative)),
-                          average(*z, len(relative)) if z is not None else None,
+    dff_avg = average(*dff, len(relative))
+    z_avg = average(*z, len(relative)) if z is not None else None
+    spont_info: SpontaneousPeakInfo | None = None
+    spont_avg: Average | None = None
+    if params.signal == "spont_peak":
+        ext_events = np.unique(np.concatenate((collect_session_event_onsets(raw, session, alignment), onsets)))
+        spont_info = sweep_spontaneous_peak_info(
+            processed,
+            raw.duration,
+            min_height_pct=params.spont_min_height_pct,
+            top_pct=params.spont_top_pct,
+            min_distance_s=params.spont_min_distance_s,
+            event_onsets_s=ext_events,
+            cancel=cancel,
+        )
+        spont_avg = scale_average_by_spont(dff_avg, spont_info)
+        if spont_info.warnings:
+            extra = " ".join(spont_info.warnings)
+            message = f"{message} {extra}".strip() if message else extra
+    return RewardAnalysis(params, source_label, message, relative, dff_avg, z_avg,
                           trials, edges, counts, first_lick_times,
-                          sweep_bleach_detrend=used_bleach, baseline_method=baseline_desc)
+                          sweep_bleach_detrend=used_bleach, baseline_method=baseline_desc,
+                          spont=spont_avg, spont_info=spont_info)
 
 
 def apply_reward_qc(base: RewardAnalysis, annotations: dict[str, LickQCEdit] | None) -> RewardAnalysis:
@@ -270,10 +314,12 @@ def apply_reward_qc(base: RewardAnalysis, annotations: dict[str, LickQCEdit] | N
         filtered_trials.append(copy_row)
 
     counts, _ = np.histogram(latencies, bins=base.bin_edges_s)
+    new_dff = average(dff_nums, dff_traces, size)
     return replace(
         base,
-        dff=average(dff_nums, dff_traces, size),
+        dff=new_dff,
         z=average(z_nums, z_traces, size) if base.z is not None else None,
+        spont=scale_average_by_spont(new_dff, base.spont_info) if base.spont is not None else None,
         trials=filtered_trials,
         lick_counts=counts,
         first_lick_times_s=dict(base.first_lick_times_s),

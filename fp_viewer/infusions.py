@@ -11,14 +11,19 @@ from .epochs import (
     BASELINE_METHOD,
     DFF_FORMULA,
     SWEEP_BLEACH_EVENT_METHOD,
+    VALID_FP_SIGNALS,
     Average,
+    SpontaneousPeakInfo,
     average,
     epoch_grid,
     evaluate_double_exp_offset,
     evaluate_f0,
     fit_double_exp_offset,
     fit_epoch,
+    scale_average_by_spont,
     smooth_trace,
+    sweep_spontaneous_peak_info,
+    validate_spont_params,
     zscore,
 )
 from .pipeline import Preview, dark_baseline_cache_key, resolve_dark_baseline
@@ -26,9 +31,11 @@ from .processing import (
     Parameters,
     Processed,
     apply_dark_baseline,
+    apply_post_filter,
     checkpoint,
     demodulate,
     extract_interleaved_ttl,
+    post_filter_cache_key,
     uses_ao_schedule,
 )
 
@@ -265,10 +272,13 @@ def load_infusion_sweep(recording: Recording, sweep: Sweep, processing: Paramete
             )
             if dark_info is not None:
                 fp = apply_dark_baseline(fp, dark_info)
+        fp = apply_post_filter(fp, processing, cancel=cancel, progress=progress)
         if fp.ttl_info and fp.ttl_info.warnings:
             warnings = [*warnings, *fp.ttl_info.warnings]
         if fp.dark_baseline and fp.dark_baseline.warnings:
             warnings = [*warnings, *fp.dark_baseline.warnings]
+        if fp.post_filter and fp.post_filter.warnings:
+            warnings = [*warnings, *fp.post_filter.warnings]
         return InfusionSweep(recording, sweep, fp, intervals, position, syringe, warnings)
 
     sweep_params = replace(
@@ -292,8 +302,11 @@ def load_infusion_sweep(recording: Recording, sweep: Sweep, processing: Paramete
         )
         if dark_info is not None:
             fp = apply_dark_baseline(fp, dark_info)
+    fp = apply_post_filter(fp, processing, cancel=cancel, progress=progress)
     if fp.dark_baseline and fp.dark_baseline.warnings:
         warnings = [*warnings, *fp.dark_baseline.warnings]
+    if fp.post_filter and fp.post_filter.warnings:
+        warnings = [*warnings, *fp.post_filter.warnings]
     return InfusionSweep(recording, sweep, fp, intervals, position, syringe, warnings)
 
 
@@ -345,6 +358,7 @@ class ShamSweepCache:
             processing.processing_mode,
             ttl_key,
             dark_baseline_cache_key(processing),
+            post_filter_cache_key(processing),
             processing.syringe_channel,
             processing.pulse_threshold_v,
         )
@@ -456,6 +470,9 @@ class SweepMultiInfusionParameters:
     smooth_s: float = 0.0
     show_individual: bool = True
     trace_display: str = "smoothed"
+    spont_min_height_pct: float = 0.2
+    spont_top_pct: float = 10.0
+    spont_min_distance_s: float = 0.2
 
     def validate(self) -> None:
         if not np.all(np.isfinite([self.pre_s, self.post_s, self.smooth_s])):
@@ -466,12 +483,13 @@ class SweepMultiInfusionParameters:
             raise ValueError("Multiple infusion smoothing window must be between 0 and 600 seconds.")
         if self.fp_color not in ("red", "green"):
             raise ValueError("Unknown infusion FP color.")
-        if self.signal not in ("dff", "z"):
+        if self.signal not in VALID_FP_SIGNALS:
             raise ValueError("Unknown multiple infusion display signal.")
         if self.baseline_mode not in INFUSION_BASELINE_DESCRIPTIONS:
             raise ValueError("Unknown infusion baseline mode.")
         if self.trace_display not in ("smoothed", "raw", "both"):
             raise ValueError("Unknown trace display mode.")
+        validate_spont_params(self.spont_min_height_pct, self.spont_top_pct, self.spont_min_distance_s)
 
 
 @dataclass
@@ -496,14 +514,25 @@ class SweepMultiInfusionAnalysis:
     sweep_bleach_detrend: bool
     baseline_method: str
     message: str
+    spont: Average | None = None
+    smoothed_spont: Average | None = None
+    spont_info: SpontaneousPeakInfo | None = None
 
     @property
     def display(self) -> Average:
-        return self.z if self.z is not None else self.dff
+        if self.params.signal == "z" and self.z is not None:
+            return self.z
+        if self.params.signal == "spont_peak" and self.spont is not None:
+            return self.spont
+        return self.dff
 
     @property
     def smoothed_display(self) -> Average | None:
-        return self.smoothed_z if self.z is not None else self.smoothed_dff
+        if self.params.signal == "z" and self.z is not None:
+            return self.smoothed_z
+        if self.params.signal == "spont_peak" and self.spont is not None:
+            return self.smoothed_spont
+        return self.smoothed_dff
 
     def inspection(self, row: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         onset = float(row["onset_s"])
@@ -540,6 +569,8 @@ class SweepMultiInfusionAnalysis:
             "edge_margin_s": _json_float(self.edge_margin_s),
             "included_dff_events": list(self.dff.numbers),
             "included_z_events": list(self.z.numbers) if self.z is not None else None,
+            "included_spont_events": list(self.spont.numbers) if self.spont is not None else None,
+            "spontaneous_peak_norm": self.spont_info.metadata() if self.spont_info is not None else None,
             "message": self.message,
             "events": self.events,
         }
@@ -672,12 +703,45 @@ def analyze_sweep_multi_infusions(
 
     dff_avg = average(dff_nums, dff_traces, len(relative))
     z_avg = average(z_nums, z_traces, len(relative)) if params.signal == "z" else None
+    spont_info: SpontaneousPeakInfo | None = None
+    spont_avg: Average | None = None
+    if params.signal == "spont_peak":
+        usable_onsets = intervals[intervals[:, 0] > 0.0, 0] if len(intervals) else np.empty(0)
+        first_onset = float(usable_onsets[0]) if len(usable_onsets) else None
+        if first_onset is not None and first_onset > fp.edge_margin_s + 1.0:
+            spont_info = sweep_spontaneous_peak_info(
+                fp,
+                raw.duration,
+                min_height_pct=params.spont_min_height_pct,
+                top_pct=params.spont_top_pct,
+                min_distance_s=params.spont_min_distance_s,
+                baseline_window_s=(fp.edge_margin_s, first_onset),
+                cancel=cancel,
+            )
+        else:
+            spont_info = sweep_spontaneous_peak_info(
+                fp,
+                raw.duration,
+                min_height_pct=params.spont_min_height_pct,
+                top_pct=params.spont_top_pct,
+                min_distance_s=params.spont_min_distance_s,
+                event_onsets_s=usable_onsets,
+                cancel=cancel,
+            )
+        spont_avg = scale_average_by_spont(dff_avg, spont_info)
     sm_dff = _smooth_average(dff_avg, aligned_fp.output_hz, params.smooth_s, cancel=cancel)
     sm_z = _smooth_average(z_avg, aligned_fp.output_hz, params.smooth_s, cancel=cancel) if z_avg is not None else None
+    sm_spont = _smooth_average(spont_avg, aligned_fp.output_hz, params.smooth_s, cancel=cancel) if spont_avg is not None else None
 
     warnings = [w for w in raw.warnings if "syringe" in w.casefold()]
+    if spont_info is not None and spont_info.warnings:
+        warnings.extend(spont_info.warnings)
     usable_rises = int(np.count_nonzero(intervals[:, 0] > 0.0)) if len(intervals) else 0
-    display_avg = z_avg if z_avg is not None else dff_avg
+    display_avg = (
+        z_avg if (params.signal == "z" and z_avg is not None)
+        else spont_avg if (params.signal == "spont_peak" and spont_avg is not None)
+        else dff_avg
+    )
     overlap_included = sum(
         1 for ev in events
         if ev["event"] in display_avg.numbers
@@ -715,4 +779,7 @@ def analyze_sweep_multi_infusions(
         sweep_bleach_detrend=used_bleach,
         baseline_method=baseline_desc,
         message=" ".join(warnings),
+        spont=spont_avg,
+        smoothed_spont=sm_spont,
+        spont_info=spont_info,
     )

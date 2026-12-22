@@ -13,9 +13,10 @@ from matplotlib.figure import Figure
 import numpy as np
 
 from . import __version__
+from .epochs import signal_axis_label
 from .gonogo import GONOGO_CATEGORIES
 from .gonogo_multi import ALL_PHASES_KEY, CohortGoNoGoCategorySummary, MultiGoNoGoResult
-from .processing import checkpoint
+from .processing import checkpoint, post_filter_description
 
 _SAFE_RE = re.compile(r"[^0-9A-Za-z._-]+")
 
@@ -43,6 +44,7 @@ def _write_entry_diagnostics_csv(path: Path, result: MultiGoNoGoResult) -> None:
         "n_trials", "hits", "misses", "false_alarms", "correct_rejections", "catch_trials",
         "hit_rate_pct", "false_alarm_rate_pct", "d_prime",
         "reward_deliveries_included", "random_rewards_included", "voluntary_licks_included",
+        "spont_status", "spont_a_ref_pct", "spont_n_peaks", "spont_n_top_peaks",
         "warnings", "error",
     ]
     with path.open("w", encoding="utf-8", newline="") as handle:
@@ -79,6 +81,10 @@ def _write_entry_diagnostics_csv(path: Path, result: MultiGoNoGoResult) -> None:
                 rw,
                 rr,
                 vol,
+                an.spont_info.status if (an is not None and an.spont_info is not None) else "",
+                f"{an.spont_info.a_ref_pct:.10g}" if (an is not None and an.spont_info is not None and np.isfinite(an.spont_info.a_ref_pct)) else "",
+                an.spont_info.n_peaks if (an is not None and an.spont_info is not None) else "",
+                an.spont_info.n_top_peaks if (an is not None and an.spont_info is not None) else "",
                 " | ".join(er.warnings),
                 er.error,
             ])
@@ -93,16 +99,21 @@ def _write_cohort_category_csv(path: Path, grp: CohortGoNoGoCategorySummary, smo
         grp.mean_z,
         grp.sem_z,
         grp.n_z.astype(float),
+        grp.mean_spont if len(grp.mean_spont) == len(grp.time_s) else np.full(len(grp.time_s), np.nan),
+        grp.sem_spont if len(grp.sem_spont) == len(grp.time_s) else np.full(len(grp.time_s), np.nan),
+        grp.n_spont.astype(float) if len(grp.n_spont) == len(grp.time_s) else np.zeros(len(grp.time_s), dtype=float),
     ]
-    header = "relative_time_s,mean_dff_percent,sem_dff_percent,n_dff,mean_z_score,sem_z_score,n_z"
+    header = "relative_time_s,mean_dff_percent,sem_dff_percent,n_dff,mean_z_score,sem_z_score,n_z,mean_spont,sem_spont,n_spont"
     if smooth_s > 0.0 and grp.smoothed_mean_dff is not None:
         cols.extend([
             grp.smoothed_mean_dff,
             grp.smoothed_sem_dff if grp.smoothed_sem_dff is not None else np.full(len(grp.time_s), np.nan),
             grp.smoothed_mean_z if grp.smoothed_mean_z is not None else np.full(len(grp.time_s), np.nan),
             grp.smoothed_sem_z if grp.smoothed_sem_z is not None else np.full(len(grp.time_s), np.nan),
+            grp.smoothed_mean_spont if grp.smoothed_mean_spont is not None else np.full(len(grp.time_s), np.nan),
+            grp.smoothed_sem_spont if grp.smoothed_sem_spont is not None else np.full(len(grp.time_s), np.nan),
         ])
-        header += ",smoothed_mean_dff_percent,smoothed_sem_dff_percent,smoothed_mean_z_score,smoothed_sem_z_score"
+        header += ",smoothed_mean_dff_percent,smoothed_sem_dff_percent,smoothed_mean_z_score,smoothed_sem_z_score,smoothed_mean_spont,smoothed_sem_spont"
     np.savetxt(path, np.column_stack(cols), delimiter=",", header=header, comments="", fmt="%.10g")
 
 
@@ -135,7 +146,7 @@ def _write_combined_cohort_csv(path: Path, result: MultiGoNoGoResult, phase_key:
 
 def _plot_across_mice_png(path: Path, result: MultiGoNoGoResult) -> None:
     p = result.params
-    metric_label = "FP z-score" if p.signal == "z" else "ΔF/F₀ (%)"
+    metric_label = signal_axis_label(p.signal)
     trace_mode = p.trace_display or "smoothed"
 
     figure = Figure(figsize=(13.5, 9.0), layout="constrained")
@@ -143,6 +154,8 @@ def _plot_across_mice_png(path: Path, result: MultiGoNoGoResult) -> None:
     gs = figure.add_gridspec(3, 4, height_ratios=[1.35, 1.0, 1.0])
     ax_overlay = figure.add_subplot(gs[0, :])
     ax_overlay.axvline(0.0, color="#526778", ls="--", lw=1.0)
+    if p.signal == "spont_peak":
+        ax_overlay.axhline(1.0, color="#c43e52", ls=":", lw=0.9)
     ax_overlay.grid(alpha=0.2)
     arrays_ov: list[np.ndarray] = []
 
@@ -154,6 +167,8 @@ def _plot_across_mice_png(path: Path, result: MultiGoNoGoResult) -> None:
         ax_sub = figure.add_subplot(gs[row, col], sharex=ax_overlay, sharey=sub_axes[0] if sub_axes else None)
         sub_axes.append(ax_sub)
         ax_sub.axvline(0.0, color="#526778", ls="--", lw=0.9)
+        if p.signal == "spont_peak":
+            ax_sub.axhline(1.0, color="#c43e52", ls=":", lw=0.8)
         ax_sub.grid(alpha=0.2)
         n_m = grp.n_mice(p.signal) if grp is not None else 0
         if grp is not None and n_m > 0:
@@ -164,6 +179,8 @@ def _plot_across_mice_png(path: Path, result: MultiGoNoGoResult) -> None:
             if p.show_individual_mice:
                 for tr in grp.mouse_traces.values():
                     if p.signal == "z" and tr.z_status != "included":
+                        continue
+                    if p.signal == "spont_peak" and tr.spont_status != "included":
                         continue
                     tr_sm = tr.smoothed_display(p.signal)
                     vals = tr_sm if (use_sm and tr_sm is not None) else tr.display_values(p.signal)
@@ -206,8 +223,10 @@ def _plot_across_mice_png(path: Path, result: MultiGoNoGoResult) -> None:
         if result.dark_baseline is not None
         else ""
     )
+    pf_desc = post_filter_description(result.processing)
+    pf_suffix = f" · {pf_desc}" if pf_desc else ""
     figure.suptitle(
-        f"Go/NoGo Multi-Mouse Comparison · {p.fp_color.capitalize()} FP ({metric_label}){dark_suffix} · "
+        f"Go/NoGo Multi-Mouse Comparison · {p.fp_color.capitalize()} FP ({metric_label}){pf_suffix}{dark_suffix} · "
         f"Trials: tone · Reward: Harp TTL + piezo ≥ {p.lick_threshold_v:g} V · Random: 1st lick post-manual",
         fontsize=10.5,
     )
@@ -226,7 +245,7 @@ def _plot_within_mice_png(path: Path, result: MultiGoNoGoResult) -> None:
     axes = figure.subplots(n_mice, 1, sharex=True)
     if n_mice == 1:
         axes = [axes]
-    metric_label = "FP z-score" if p.signal == "z" else "ΔF/F₀ (%)"
+    metric_label = signal_axis_label(p.signal)
     trace_mode = p.trace_display or "smoothed"
 
     for ax, mouse in zip(axes, mice):
@@ -248,6 +267,8 @@ def _plot_within_mice_png(path: Path, result: MultiGoNoGoResult) -> None:
                 ax.plot(tr.time_s, raw_vals, lw=1.2, color=color, label=f"{label} ({tr.total_events})")
                 arrays.append(raw_vals)
         ax.axvline(0.0, color="#526778", ls="--", lw=1.0)
+        if p.signal == "spont_peak":
+            ax.axhline(1.0, color="#c43e52", ls=":", lw=0.9)
         ax.grid(alpha=0.18)
         ax.set_ylabel(metric_label)
         ax.set_title(f"Mouse {mouse}", fontsize=10)
@@ -256,7 +277,9 @@ def _plot_within_mice_png(path: Path, result: MultiGoNoGoResult) -> None:
         _set_ylims(ax, arrays)
     axes[-1].set_xlim(-p.pre_s, p.post_s)
     axes[-1].set_xlabel("Time from event onset (s)")
-    figure.suptitle(f"Within-Mouse Go/NoGo Comparison · {p.fp_color.capitalize()} FP ({metric_label})", fontsize=11)
+    pf_desc = post_filter_description(result.processing)
+    pf_suffix = f" · {pf_desc}" if pf_desc else ""
+    figure.suptitle(f"Within-Mouse Go/NoGo Comparison · {p.fp_color.capitalize()} FP ({metric_label}){pf_suffix}", fontsize=11)
     figure.savefig(path, dpi=150)
     figure.clear()
 
@@ -298,11 +321,13 @@ def export_gonogo_multi(
         checkpoint(cancel)
         sm_dff = tr.smoothed_dff if tr.smoothed_dff is not None else np.full(len(tr.time_s), np.nan)
         sm_z = tr.smoothed_z if tr.smoothed_z is not None else np.full(len(tr.time_s), np.nan)
+        sp = tr.spont if len(tr.spont) == len(tr.time_s) else np.full(len(tr.time_s), np.nan)
+        sm_sp = tr.smoothed_spont if tr.smoothed_spont is not None else np.full(len(tr.time_s), np.nan)
         np.savetxt(
             within_dir / f"{_safe_name(mouse)}__{cat_key.lower()}.csv",
-            np.column_stack((tr.time_s, tr.dff, tr.z_score, sm_dff, sm_z)),
+            np.column_stack((tr.time_s, tr.dff, tr.z_score, sm_dff, sm_z, sp, sm_sp)),
             delimiter=",",
-            header="relative_time_s,dff_percent,z_score,smoothed_dff_percent,smoothed_z_score",
+            header="relative_time_s,dff_percent,z_score,smoothed_dff_percent,smoothed_z_score,spont_norm,smoothed_spont_norm",
             comments="",
             fmt="%.10g",
         )

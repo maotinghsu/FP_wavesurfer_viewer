@@ -6,7 +6,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
-from scipy import signal
+from scipy import ndimage, signal
 
 if TYPE_CHECKING:
     from .epochs import SweepBleachDetrend
@@ -17,6 +17,13 @@ PROCESSING_MODES = (
     ("interleaved_ttl", "Interleaved TTL"),
 )
 _VALID_PROCESSING_MODES = {key for key, _ in PROCESSING_MODES}
+
+POST_FILTERS = (
+    ("none", "None"),
+    ("butterworth", "Butterworth"),
+    ("gaussian", "Gaussian"),
+)
+_VALID_POST_FILTERS = {key for key, _ in POST_FILTERS}
 
 
 def _json_float(value: float) -> float | None:
@@ -71,6 +78,9 @@ class Parameters:
     dark_baseline_enabled: bool = False
     dark_baseline_path: str = ""
     dark_baseline_sweep: str = ""
+    post_filter: str = "none"
+    post_filter_hz: float = 10.0
+    post_filter_order: int = 2
 
     def validate(self, fs: float) -> None:
         if not np.isfinite(fs) or fs <= 0:
@@ -79,6 +89,12 @@ class Parameters:
             raise ValueError("Pulse threshold must be finite.")
         if self.processing_mode not in _VALID_PROCESSING_MODES:
             raise ValueError(f"Unknown FP processing mode: {self.processing_mode}")
+        if self.post_filter not in _VALID_POST_FILTERS:
+            raise ValueError(f"Unknown post-extraction filter: {self.post_filter}")
+        if not np.isfinite(self.post_filter_hz) or self.post_filter_hz <= 0:
+            raise ValueError("Post-extraction low-pass cutoff must be finite and positive.")
+        if type(self.post_filter_order) is not int or not (1 <= self.post_filter_order <= 8):
+            raise ValueError("Butterworth filter order must be an integer between 1 and 8.")
         if (type(self.red_enabled) is not bool or type(self.green_enabled) is not bool
                 or type(self.ttl_subtract_dark) is not bool or type(self.bleach_detrend) is not bool
                 or type(self.dark_baseline_enabled) is not bool):
@@ -123,6 +139,8 @@ class Parameters:
                 raise ValueError("All carrier demodulation parameters must be finite.")
             if not 0 < self.output_hz <= fs:
                 raise ValueError(f"Output rate must be greater than 0 and no more than {fs:g} Hz.")
+            if self.post_filter != "none" and not (self.post_filter_hz < self.output_hz / 2):
+                raise ValueError("Post-extraction low-pass cutoff must be below half the output rate (Nyquist).")
             if self.red_enabled:
                 if not 0 < self.carrier_hz < fs / 2:
                     raise ValueError(f"Carrier must be between 0 and {fs / 2:g} Hz (input Nyquist).")
@@ -257,6 +275,44 @@ class DarkBaselineInfo:
         return f"−{self.mean:.4g} ± {self.sd:.3g}{unit_suffix}"
 
 
+@dataclass(frozen=True)
+class PostFilterInfo:
+    """Provenance for optional post-extraction zero-phase FP low-pass filtering."""
+    filter_type: str
+    cutoff_hz: float
+    order: int | None
+    effective_order: int | None
+    design_cutoff_hz: float | None
+    sigma_ms: float | None
+    sigma_samples: float | None
+    sample_rate_hz: float
+    edge_margin_s: float
+    warnings: tuple[str, ...] = ()
+
+    def metadata(self) -> dict:
+        return {
+            "filter_type": self.filter_type,
+            "cutoff_hz": _json_float(self.cutoff_hz),
+            "order": int(self.order) if self.order is not None else None,
+            "effective_order": int(self.effective_order) if self.effective_order is not None else None,
+            "design_cutoff_hz": _json_float(self.design_cutoff_hz) if self.design_cutoff_hz is not None else None,
+            "sigma_ms": _json_float(self.sigma_ms) if self.sigma_ms is not None else None,
+            "sigma_samples": _json_float(self.sigma_samples) if self.sigma_samples is not None else None,
+            "sample_rate_hz": _json_float(self.sample_rate_hz),
+            "edge_margin_s": _json_float(self.edge_margin_s),
+            "warnings": list(self.warnings),
+        }
+
+    def short_summary(self) -> str:
+        if self.filter_type == "butterworth":
+            ord_txt = f"order {self.order}, zero-phase" if self.order is not None else "zero-phase"
+            return f"Butterworth LP {self.cutoff_hz:g} Hz ({ord_txt})"
+        if self.filter_type == "gaussian":
+            sig_txt = f"σ = {self.sigma_ms:.3g} ms" if self.sigma_ms is not None else ""
+            return f"Gaussian LP {self.cutoff_hz:g} Hz ({sig_txt})" if sig_txt else f"Gaussian LP {self.cutoff_hz:g} Hz"
+        return f"LP {self.cutoff_hz:g} Hz"
+
+
 @dataclass
 class Processed:
     time_s: np.ndarray
@@ -271,6 +327,7 @@ class Processed:
     dark_windows_s: np.ndarray | None = None
     sweep_bleach: SweepBleachDetrend | None = None
     dark_baseline: DarkBaselineInfo | None = None
+    post_filter: PostFilterInfo | None = None
 
 
 def apply_dark_baseline(processed: Processed, dark: DarkBaselineInfo) -> Processed:
@@ -317,6 +374,156 @@ def apply_dark_baseline(processed: Processed, dark: DarkBaselineInfo) -> Process
         dark_windows_s=processed.dark_windows_s,
         sweep_bleach=processed.sweep_bleach,
         dark_baseline=info,
+        post_filter=processed.post_filter,
+    )
+
+
+def gaussian_sigma_s(cutoff_hz: float) -> float:
+    """Return time-domain Gaussian standard deviation (seconds) for a -3 dB cutoff in Hz."""
+    fc = float(cutoff_hz)
+    if not np.isfinite(fc) or fc <= 0.0:
+        raise ValueError("Gaussian low-pass cutoff must be finite and positive.")
+    return float(np.sqrt(np.log(2.0)) / (2.0 * np.pi * fc))
+
+
+def post_filter_cache_key(params: Parameters) -> tuple:
+    """Return a cache-key fragment capturing post-extraction low-pass filter settings."""
+    if params.post_filter == "none":
+        return ("none",)
+    if params.post_filter == "butterworth":
+        return ("butterworth", float(params.post_filter_hz), int(params.post_filter_order))
+    return (params.post_filter, float(params.post_filter_hz))
+
+
+def post_filter_description(params: Parameters) -> str | None:
+    """Return a concise human-readable description of active post-filter settings, or None when off."""
+    if params.post_filter == "none":
+        return None
+    if params.post_filter == "butterworth":
+        return f"Butterworth LP {params.post_filter_hz:g} Hz (order {params.post_filter_order}, zero-phase)"
+    if params.post_filter == "gaussian":
+        sigma_ms = gaussian_sigma_s(params.post_filter_hz) * 1e3
+        return f"Gaussian LP {params.post_filter_hz:g} Hz (σ = {sigma_ms:.3g} ms)"
+    return None
+
+
+def apply_post_filter(
+    processed: Processed,
+    params: Parameters,
+    cancel: Callable[[], bool] | None = None,
+    progress: Callable[[str], None] = lambda _: None,
+) -> Processed:
+    """Apply optional zero-phase Butterworth or Gaussian low-pass filtering to an extracted FP envelope."""
+    if params.post_filter == "none":
+        return processed
+    if params.post_filter not in _VALID_POST_FILTERS:
+        raise ValueError(f"Unknown post-extraction filter: {params.post_filter}")
+    fc = float(params.post_filter_hz)
+    if not np.isfinite(fc) or fc <= 0.0:
+        raise ValueError("Post-extraction low-pass cutoff must be finite and positive.")
+    if type(params.post_filter_order) is not int or not (1 <= params.post_filter_order <= 8):
+        raise ValueError("Butterworth filter order must be an integer between 1 and 8.")
+
+    fs = float(processed.output_hz)
+    if not np.isfinite(fs) or fs <= 0.0:
+        raise ValueError("Extracted FP sample rate must be finite and positive.")
+    if not (fc < fs / 2.0):
+        raise ValueError(
+            f"Post-extraction low-pass cutoff ({fc:g} Hz) must be below half the extracted FP rate "
+            f"({fs / 2.0:g} Hz Nyquist)."
+        )
+
+    checkpoint(cancel)
+    values = np.asarray(processed.envelope, dtype=np.float64)
+    n = len(values)
+    finite = np.isfinite(values)
+    if n == 0 or not np.any(finite):
+        raise ValueError("Extracted FP trace contains no finite samples to filter.")
+
+    warnings_list: list[str] = []
+    if params.post_filter == "butterworth":
+        if n < 4:
+            raise ValueError("Extracted FP trace is too short for the selected Butterworth low-pass filter.")
+        order = int(params.post_filter_order)
+        # Bilinearly pre-warped single-pass cutoff so zero-phase sosfiltfilt has exact -3 dB at fc
+        # while remaining strictly below Nyquist for all 0 < fc < fs / 2.
+        omega_c = float(np.tan(np.pi * fc / fs))
+        omega_d = omega_c / ((np.sqrt(2.0) - 1.0) ** (1.0 / (2.0 * order)))
+        design_hz = min(float((fs / np.pi) * np.arctan(omega_d)), fs * 0.499999)
+        sos = signal.butter(order, design_hz, fs=fs, output="sos")
+        pad = min(n - 1, max(3 * (2 * sos.shape[0] + 1), int(np.ceil(3.0 * fs / fc))))
+        progress(f"Applying Butterworth low-pass ({fc:g} Hz, order {order})…")
+        checkpoint(cancel)
+        if np.all(finite):
+            filtered = signal.sosfiltfilt(sos, values, padlen=pad)
+        else:
+            idx = np.arange(n, dtype=np.float64)
+            valid_idx = np.flatnonzero(finite).astype(np.float64)
+            bridged = np.interp(idx, valid_idx, values[finite])
+            filtered = signal.sosfiltfilt(sos, bridged, padlen=pad)
+            filtered[~finite] = np.nan
+            warnings_list.append(
+                f"Post-filter (Butterworth): linearly bridged {int(np.count_nonzero(~finite))} non-finite sample(s) before zero-phase filtering."
+            )
+        post_margin = 3.0 / fc
+        info = PostFilterInfo(
+            filter_type="butterworth",
+            cutoff_hz=fc,
+            order=order,
+            effective_order=2 * order,
+            design_cutoff_hz=design_hz,
+            sigma_ms=None,
+            sigma_samples=None,
+            sample_rate_hz=fs,
+            edge_margin_s=post_margin,
+            warnings=tuple(warnings_list),
+        )
+    else:
+        sigma_s = gaussian_sigma_s(fc)
+        sigma_n = sigma_s * fs
+        progress(f"Applying Gaussian low-pass ({fc:g} Hz, σ = {sigma_s * 1e3:.2f} ms)…")
+        checkpoint(cancel)
+        if np.all(finite):
+            filtered = ndimage.gaussian_filter1d(values, sigma=sigma_n, mode="reflect")
+        else:
+            safe = np.where(finite, values, 0.0)
+            num = ndimage.gaussian_filter1d(safe, sigma=sigma_n, mode="reflect")
+            den = ndimage.gaussian_filter1d(finite.astype(np.float64), sigma=sigma_n, mode="reflect")
+            filtered = np.full(n, np.nan, dtype=np.float64)
+            ok = finite & (den > 1e-12)
+            filtered[ok] = num[ok] / den[ok]
+            warnings_list.append(
+                f"Post-filter (Gaussian): normalized around {int(np.count_nonzero(~finite))} non-finite sample(s)."
+            )
+        post_margin = 3.0 * sigma_s
+        info = PostFilterInfo(
+            filter_type="gaussian",
+            cutoff_hz=fc,
+            order=None,
+            effective_order=None,
+            design_cutoff_hz=None,
+            sigma_ms=sigma_s * 1e3,
+            sigma_samples=sigma_n,
+            sample_rate_hz=fs,
+            edge_margin_s=post_margin,
+            warnings=tuple(warnings_list),
+        )
+
+    checkpoint(cancel)
+    return Processed(
+        time_s=processed.time_s,
+        envelope=filtered,
+        output_hz=processed.output_hz,
+        edge_margin_s=max(float(processed.edge_margin_s), float(post_margin)),
+        raw_on=processed.raw_on,
+        dark_mean=processed.dark_mean,
+        dark_sd=processed.dark_sd,
+        ttl_info=processed.ttl_info,
+        on_windows_s=processed.on_windows_s,
+        dark_windows_s=processed.dark_windows_s,
+        sweep_bleach=processed.sweep_bleach,
+        dark_baseline=processed.dark_baseline,
+        post_filter=info,
     )
 
 

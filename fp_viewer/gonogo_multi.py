@@ -42,9 +42,12 @@ from .processing import (
     Processed,
     TTLDiagnostics,
     apply_dark_baseline,
+    apply_post_filter,
     checkpoint,
     demodulate,
     extract_interleaved_ttl,
+    post_filter_cache_key,
+    post_filter_description,
     uses_ao_schedule,
 )
 from .sync import Alignment, align_sweep
@@ -87,6 +90,9 @@ class MultiGoNoGoParameters:
     trace_display: str = "smoothed"
     show_individual_mice: bool = True
     layout_mode: str = "overlay"
+    spont_min_height_pct: float = 0.2
+    spont_top_pct: float = 10.0
+    spont_min_distance_s: float = 0.2
 
     def validate(self) -> None:
         GoNoGoParameters(
@@ -97,6 +103,9 @@ class MultiGoNoGoParameters:
             signal=self.signal,
             lick_threshold_v=self.lick_threshold_v,
             quiet_s=self.quiet_s,
+            spont_min_height_pct=self.spont_min_height_pct,
+            spont_top_pct=self.spont_top_pct,
+            spont_min_distance_s=self.spont_min_distance_s,
         ).validate()
         if not np.isfinite(self.smooth_s) or not (0.0 <= self.smooth_s <= 60.0):
             raise ValueError("Smoothing window must be between 0 and 60 seconds.")
@@ -262,6 +271,7 @@ class GoNoGoSweepCache:
             processing.processing_mode,
             mode_key,
             dark_baseline_cache_key(processing),
+            post_filter_cache_key(processing),
             processing.alignment_channel,
             processing.syringe_channel,
             processing.pulse_threshold_v,
@@ -335,6 +345,8 @@ class GoNoGoSweepCache:
             )
             if dark_info is not None:
                 processed = apply_dark_baseline(processed, dark_info)
+
+        processed = apply_post_filter(processed, processing, cancel=cancel, progress=progress)
 
         if processing.bleach_detrend:
             processed = replace(
@@ -417,12 +429,23 @@ class MouseGoNoGoCategoryTrace:
     z_status: str
     smoothed_dff: np.ndarray | None
     smoothed_z: np.ndarray | None
+    spont: np.ndarray = field(default_factory=lambda: np.empty(0))
+    spont_status: str = ""
+    smoothed_spont: np.ndarray | None = None
 
     def display_values(self, signal: str) -> np.ndarray:
-        return self.z_score if signal == "z" else self.dff
+        if signal == "z":
+            return self.z_score
+        if signal == "spont_peak":
+            return self.spont if len(self.spont) else np.full(len(self.dff), np.nan, dtype=float)
+        return self.dff
 
     def smoothed_display(self, signal: str) -> np.ndarray | None:
-        return self.smoothed_z if signal == "z" else self.smoothed_dff
+        if signal == "z":
+            return self.smoothed_z
+        if signal == "spont_peak":
+            return self.smoothed_spont
+        return self.smoothed_dff
 
 
 @dataclass
@@ -445,18 +468,28 @@ class CohortGoNoGoCategorySummary:
     smoothed_mean_z: np.ndarray | None
     smoothed_sem_z: np.ndarray | None
     mouse_traces: dict[str, MouseGoNoGoCategoryTrace]
+    mean_spont: np.ndarray = field(default_factory=lambda: np.empty(0))
+    sem_spont: np.ndarray = field(default_factory=lambda: np.empty(0))
+    n_spont: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
+    smoothed_mean_spont: np.ndarray | None = None
+    smoothed_sem_spont: np.ndarray | None = None
 
     def display_mean_sem(self, signal: str) -> tuple[np.ndarray, np.ndarray]:
-        return (self.mean_z, self.sem_z) if signal == "z" else (self.mean_dff, self.sem_dff)
+        if signal == "z":
+            return self.mean_z, self.sem_z
+        if signal == "spont_peak":
+            return self.mean_spont, self.sem_spont
+        return self.mean_dff, self.sem_dff
 
     def smoothed_mean_sem(self, signal: str) -> tuple[np.ndarray | None, np.ndarray | None]:
-        return (self.smoothed_mean_z, self.smoothed_sem_z) if signal == "z" else (
-            self.smoothed_mean_dff,
-            self.smoothed_sem_dff,
-        )
+        if signal == "z":
+            return self.smoothed_mean_z, self.smoothed_sem_z
+        if signal == "spont_peak":
+            return self.smoothed_mean_spont, self.smoothed_sem_spont
+        return self.smoothed_mean_dff, self.smoothed_sem_dff
 
     def n_mice(self, signal: str) -> int:
-        arr = self.n_z if signal == "z" else self.n_dff
+        arr = self.n_z if signal == "z" else self.n_spont if signal == "spont_peak" else self.n_dff
         return int(np.max(arr)) if len(arr) else 0
 
 
@@ -502,11 +535,15 @@ class MultiGoNoGoResult:
             if er.analysis is not None:
                 item["behavior_summary"] = er.analysis.behavior_summary
                 item["sweep_bleach_detrend"] = bool(er.analysis.sweep_bleach_detrend)
+                item["spontaneous_peak_norm"] = (
+                    er.analysis.spont_info.metadata() if er.analysis.spont_info is not None else None
+                )
                 item["category_event_counts"] = {
                     cat: {
                         "detected": grp.detected,
                         "included_dff": len(grp.dff.numbers),
                         "included_z": len(grp.z.numbers) if grp.z is not None else 0,
+                        "included_spont": len(grp.spont.numbers) if grp.spont is not None else 0,
                     }
                     for cat, grp in er.analysis.groups.items()
                 }
@@ -519,10 +556,12 @@ class MultiGoNoGoResult:
                 "mice": summary.mice,
                 "n_mice_dff": summary.n_mice("dff"),
                 "n_mice_z": summary.n_mice("z"),
+                "n_mice_spont": summary.n_mice("spont_peak"),
             }
         return {
             "parameters": asdict(self.params),
             "processing": asdict(self.processing),
+            "post_filter_description": post_filter_description(self.processing),
             "mice": self.mice,
             "phases": self.phases,
             "time_grid_samples": len(self.time_s),
@@ -578,6 +617,9 @@ def compute_multi_gonogo(
         signal=params.signal,
         lick_threshold_v=params.lick_threshold_v,
         quiet_s=params.quiet_s,
+        spont_min_height_pct=params.spont_min_height_pct,
+        spont_top_pct=params.spont_top_pct,
+        spont_min_distance_s=params.spont_min_distance_s,
     )
 
     entry_results: list[GoNoGoEntryResult] = []
@@ -650,6 +692,8 @@ def compute_multi_gonogo(
             entry_warnings = list(loaded.raw.warnings) + list(loaded.session.warnings)
             if loaded.processed.dark_baseline is not None and loaded.processed.dark_baseline.warnings:
                 entry_warnings.extend(loaded.processed.dark_baseline.warnings)
+            if loaded.processed.post_filter is not None and loaded.processed.post_filter.warnings:
+                entry_warnings.extend(loaded.processed.post_filter.warnings)
             if not loaded.alignment.usable:
                 entry_warnings.append(f"Session timing unresolved ({loaded.alignment.reason}); only native piezo available.")
             entry_results.append(GoNoGoEntryResult(
@@ -703,6 +747,7 @@ def compute_multi_gonogo(
                 checkpoint(cancel)
                 dff_arrays: list[np.ndarray] = []
                 z_arrays: list[np.ndarray] = []
+                sp_arrays: list[np.ndarray] = []
                 used_ids: list[str] = []
                 total_events = 0
                 for er in m_entries:
@@ -714,13 +759,18 @@ def compute_multi_gonogo(
                         total_events += len(grp.dff.numbers)
                     if grp.z is not None and grp.z.numbers:
                         z_arrays.append(_interp_masked(time_s, er.analysis.time_s, grp.z.mean))
+                    if grp.spont is not None and grp.spont.numbers:
+                        sp_arrays.append(_interp_masked(time_s, er.analysis.time_s, grp.spont.mean))
 
                 if not dff_arrays:
                     dff_mean = np.full(len(time_s), np.nan, dtype=float)
                     z_mean = np.full(len(time_s), np.nan, dtype=float)
                     z_status = "no_events"
+                    sp_mean = np.full(len(time_s), np.nan, dtype=float)
+                    sp_status = "no_events"
                     sm_dff = np.full(len(time_s), np.nan, dtype=float) if params.smooth_s > 0.0 else None
                     sm_z = np.full(len(time_s), np.nan, dtype=float) if params.smooth_s > 0.0 else None
+                    sm_sp = np.full(len(time_s), np.nan, dtype=float) if params.smooth_s > 0.0 else None
                 else:
                     dff_mean, _, _ = _mean_across_arrays(dff_arrays)
                     sm_dff = smooth_trace(dff_mean, common_hz, params.smooth_s)
@@ -732,6 +782,14 @@ def compute_multi_gonogo(
                         z_mean = np.full(len(time_s), np.nan, dtype=float)
                         z_status = "zero_baseline_variance"
                         sm_z = np.full(len(time_s), np.nan, dtype=float) if params.smooth_s > 0.0 else None
+                    if sp_arrays:
+                        sp_mean, _, _ = _mean_across_arrays(sp_arrays)
+                        sp_status = "included"
+                        sm_sp = smooth_trace(sp_mean, common_hz, params.smooth_s)
+                    else:
+                        sp_mean = np.full(len(time_s), np.nan, dtype=float)
+                        sp_status = "no_spontaneous_peaks"
+                        sm_sp = np.full(len(time_s), np.nan, dtype=float) if params.smooth_s > 0.0 else None
 
                 within_mouse[(mouse, phase_key, cat_key)] = MouseGoNoGoCategoryTrace(
                     mouse=mouse,
@@ -747,6 +805,9 @@ def compute_multi_gonogo(
                     z_status=z_status,
                     smoothed_dff=sm_dff,
                     smoothed_z=sm_z,
+                    spont=sp_mean,
+                    spont_status=sp_status,
+                    smoothed_spont=sm_sp,
                 )
 
     cohort: dict[tuple[str, str], CohortGoNoGoCategorySummary] = {}
@@ -756,8 +817,10 @@ def compute_multi_gonogo(
             m_traces: dict[str, MouseGoNoGoCategoryTrace] = {}
             dff_list: list[np.ndarray] = []
             z_list: list[np.ndarray] = []
+            sp_list: list[np.ndarray] = []
             sm_dff_list: list[np.ndarray] = []
             sm_z_list: list[np.ndarray] = []
+            sm_sp_list: list[np.ndarray] = []
             contrib_mice: list[str] = []
             for mouse in mice:
                 tr = within_mouse.get((mouse, phase_key, cat_key))
@@ -768,10 +831,14 @@ def compute_multi_gonogo(
                 dff_list.append(tr.dff)
                 if tr.z_status == "included":
                     z_list.append(tr.z_score)
+                if tr.spont_status == "included" and len(tr.spont):
+                    sp_list.append(tr.spont)
                 if tr.smoothed_dff is not None:
                     sm_dff_list.append(tr.smoothed_dff)
                 if tr.smoothed_z is not None and tr.z_status == "included":
                     sm_z_list.append(tr.smoothed_z)
+                if tr.smoothed_spont is not None and tr.spont_status == "included":
+                    sm_sp_list.append(tr.smoothed_spont)
 
             if dff_list:
                 mean_dff, sem_dff, n_dff = _mean_across_arrays(dff_list)
@@ -785,6 +852,12 @@ def compute_multi_gonogo(
                 mean_z = np.full(len(time_s), np.nan, dtype=float)
                 sem_z = np.full(len(time_s), np.nan, dtype=float)
                 n_z = np.zeros(len(time_s), dtype=int)
+            if sp_list:
+                mean_sp, sem_sp, n_sp = _mean_across_arrays(sp_list)
+            else:
+                mean_sp = np.full(len(time_s), np.nan, dtype=float)
+                sem_sp = np.full(len(time_s), np.nan, dtype=float)
+                n_sp = np.zeros(len(time_s), dtype=int)
 
             if params.smooth_s > 0.0 and sm_dff_list:
                 sm_mean_dff, sm_sem_dff, _ = _mean_across_arrays(sm_dff_list)
@@ -794,6 +867,10 @@ def compute_multi_gonogo(
                 sm_mean_z, sm_sem_z, _ = _mean_across_arrays(sm_z_list)
             else:
                 sm_mean_z = sm_sem_z = None
+            if params.smooth_s > 0.0 and sm_sp_list:
+                sm_mean_sp, sm_sem_sp, _ = _mean_across_arrays(sm_sp_list)
+            else:
+                sm_mean_sp = sm_sem_sp = None
 
             cohort[(phase_key, cat_key)] = CohortGoNoGoCategorySummary(
                 phase=phase_key,
@@ -814,6 +891,11 @@ def compute_multi_gonogo(
                 smoothed_mean_z=sm_mean_z,
                 smoothed_sem_z=sm_sem_z,
                 mouse_traces=m_traces,
+                mean_spont=mean_sp,
+                sem_spont=sem_sp,
+                n_spont=n_sp,
+                smoothed_mean_spont=sm_mean_sp,
+                smoothed_sem_spont=sm_sem_sp,
             )
 
     warnings: list[str] = []

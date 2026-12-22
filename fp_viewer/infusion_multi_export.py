@@ -13,6 +13,7 @@ from matplotlib.figure import Figure
 import numpy as np
 
 from . import __version__
+from .epochs import signal_axis_label
 from .infusion_bleach import BLEACH_MODEL_LABELS, _interp_masked
 from .infusion_multi import (
     DrugGroupSummary,
@@ -20,7 +21,7 @@ from .infusion_multi import (
     MultiInfusionResult,
     _build_grid_from_traces,
 )
-from .processing import checkpoint
+from .processing import checkpoint, post_filter_description
 
 _SAFE_RE = re.compile(r"[^0-9A-Za-z._-]+")
 
@@ -65,6 +66,7 @@ def _write_entry_diagnostics_csv(path: Path, result: MultiInfusionResult) -> Non
         "control_scale", "control_offset",
         "A1", "tau1_s", "A2", "tau2_s", "C",
         "intercept", "slope_per_s", "mean", "n_events",
+        "spont_status", "spont_a_ref_pct", "spont_n_peaks", "spont_n_top_peaks",
         *(("ttl_pulse_rate_hz", "ttl_dark_mean", "ttl_dark_cycle_sd", "ttl_dark_sample_sd") if is_ttl else ()),
         "warnings", "error",
     ]
@@ -114,6 +116,10 @@ def _write_entry_diagnostics_csv(path: Path, result: MultiInfusionResult) -> Non
                 fp.get("slope_per_s", ""),
                 fp.get("mean", ""),
                 n_events,
+                er.spont_status,
+                f"{er.spont_info.a_ref_pct:.10g}" if (er.spont_info is not None and np.isfinite(er.spont_info.a_ref_pct)) else "",
+                er.spont_info.n_peaks if er.spont_info is not None else "",
+                er.spont_info.n_top_peaks if er.spont_info is not None else "",
                 *ttl_cols,
                 " | ".join(er.warnings),
                 er.error,
@@ -133,8 +139,10 @@ def _write_mouse_trace_csv(
         trace.smoothed_dff if trace.smoothed_dff is not None else np.full(len(trace.time_s), np.nan),
         trace.smoothed_z if trace.smoothed_z is not None else np.full(len(trace.time_s), np.nan),
         trace.filter_edge.astype(int),
+        trace.spont_norm if len(trace.spont_norm) == len(trace.time_s) else np.full(len(trace.time_s), np.nan),
+        trace.smoothed_spont if trace.smoothed_spont is not None else np.full(len(trace.time_s), np.nan),
     ]
-    header = "time_from_infusion_s,dff_percent,z_score,smoothed_dff_percent,smoothed_z_score,filter_edge"
+    header = "time_from_infusion_s,dff_percent,z_score,smoothed_dff_percent,smoothed_z_score,filter_edge,spont_norm,smoothed_spont_norm"
     if bleach_obj is not None and len(bleach_obj.time_s) == len(trace.time_s):
         cols.extend([bleach_obj.envelope, bleach_obj.predicted_f0])
         header += ",envelope,predicted_f0"
@@ -150,16 +158,21 @@ def _write_group_csv(path: Path, group: DrugGroupSummary, smooth_s: float) -> No
         group.mean_z,
         group.sem_z,
         group.n_z.astype(float),
+        group.mean_spont if len(group.mean_spont) == len(group.time_s) else np.full(len(group.time_s), np.nan),
+        group.sem_spont if len(group.sem_spont) == len(group.time_s) else np.full(len(group.time_s), np.nan),
+        group.n_spont.astype(float) if len(group.n_spont) == len(group.time_s) else np.zeros(len(group.time_s), dtype=float),
     ]
-    header = "time_from_infusion_s,mean_dff_percent,sem_dff_percent,n_dff,mean_z_score,sem_z_score,n_z"
+    header = "time_from_infusion_s,mean_dff_percent,sem_dff_percent,n_dff,mean_z_score,sem_z_score,n_z,mean_spont,sem_spont,n_spont"
     if smooth_s > 0.0 and group.smoothed_mean_dff is not None:
         cols.extend([
             group.smoothed_mean_dff,
             group.smoothed_sem_dff if group.smoothed_sem_dff is not None else np.full(len(group.time_s), np.nan),
             group.smoothed_mean_z if group.smoothed_mean_z is not None else np.full(len(group.time_s), np.nan),
             group.smoothed_sem_z if group.smoothed_sem_z is not None else np.full(len(group.time_s), np.nan),
+            group.smoothed_mean_spont if group.smoothed_mean_spont is not None else np.full(len(group.time_s), np.nan),
+            group.smoothed_sem_spont if group.smoothed_sem_spont is not None else np.full(len(group.time_s), np.nan),
         ])
-        header += ",smoothed_mean_dff_percent,smoothed_sem_dff_percent,smoothed_mean_z_score,smoothed_sem_z_score"
+        header += ",smoothed_mean_dff_percent,smoothed_sem_dff_percent,smoothed_mean_z_score,smoothed_sem_z_score,smoothed_mean_spont,smoothed_sem_spont"
     np.savetxt(path, np.column_stack(cols), delimiter=",", header=header, comments="", fmt="%.10g")
 
 
@@ -232,7 +245,7 @@ def _plot_across_mice_png(path: Path, result: MultiInfusionResult) -> None:
     axes = figure.subplots(2 if has_sub else 1, 1, sharex=True)
     if not has_sub:
         axes = [axes]
-    metric_label = "FP z-score" if p.signal == "z" else "ΔF/F₀ (%)"
+    metric_label = signal_axis_label(p.signal)
 
     def _draw_panel(ax, groups: dict[str, DrugGroupSummary], title: str) -> None:
         arrays: list[np.ndarray | tuple[np.ndarray, np.ndarray]] = []
@@ -266,6 +279,8 @@ def _plot_across_mice_png(path: Path, result: MultiInfusionResult) -> None:
             ax.plot(grp.time_s, plot_mean, lw=1.8, color=color, label=label)
             arrays.append((plot_mean, grp_int))
         ax.axhline(0.0, color="#777777", ls="--", lw=0.9)
+        if p.signal == "spont_peak":
+            ax.axhline(1.0, color="#c43e52", ls=":", lw=0.9)
         ax.axvline(0.0, color="#d17a20", ls="--", lw=1.1)
         ax.grid(alpha=0.18)
         ax.set_ylabel(metric_label)
@@ -286,10 +301,12 @@ def _plot_across_mice_png(path: Path, result: MultiInfusionResult) -> None:
         if result.dark_baseline is not None
         else ""
     )
+    pf_desc = post_filter_description(result.processing)
+    pf_suffix = f" · {pf_desc}" if pf_desc else ""
     _draw_panel(
         axes[0],
         result.drug_summaries,
-        f"Across-Mice Drug Comparison · {p.fp_color.capitalize()} FP · {model_text}{dark_suffix}",
+        f"Across-Mice Drug Comparison · {p.fp_color.capitalize()} FP · {model_text}{pf_suffix}{dark_suffix}",
     )
     if has_sub:
         _draw_panel(
@@ -313,7 +330,7 @@ def _plot_within_mice_png(path: Path, result: MultiInfusionResult) -> None:
     axes = figure.subplots(n_mice, 1, sharex=True)
     if n_mice == 1:
         axes = [axes]
-    metric_label = "FP z-score" if p.signal == "z" else "ΔF/F₀ (%)"
+    metric_label = signal_axis_label(p.signal)
     trace_mode = p.trace_display or "smoothed"
     for ax, mouse in zip(axes, mice):
         arrays: list[np.ndarray | tuple[np.ndarray, np.ndarray]] = []
@@ -336,6 +353,8 @@ def _plot_within_mice_png(path: Path, result: MultiInfusionResult) -> None:
                 ax.plot(tr.time_s, raw_vals, lw=1.1, color=color, label=drug)
                 arrays.append((raw_vals, interior))
         ax.axhline(0.0, color="#777777", ls="--", lw=0.8)
+        if p.signal == "spont_peak":
+            ax.axhline(1.0, color="#c43e52", ls=":", lw=0.9)
         ax.axvline(0.0, color="#d17a20", ls="--", lw=1.0)
         ax.grid(alpha=0.18)
         ax.set_ylabel(metric_label)
@@ -351,8 +370,10 @@ def _plot_within_mice_png(path: Path, result: MultiInfusionResult) -> None:
         if (p.analysis_mode == "bleach" and p.detrend_with_control)
         else BLEACH_MODEL_LABELS[p.model]
     )
+    pf_desc = post_filter_description(result.processing)
+    pf_suffix = f" · {pf_desc}" if pf_desc else ""
     figure.suptitle(
-        f"Within-Mouse Multi-Drug Infusion Comparison · {p.fp_color.capitalize()} FP · {model_text}",
+        f"Within-Mouse Multi-Drug Infusion Comparison · {p.fp_color.capitalize()} FP · {model_text}{pf_suffix}",
         fontsize=11,
     )
     figure.savefig(path, dpi=150)
